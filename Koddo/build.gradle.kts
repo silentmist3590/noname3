@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "Koddo (koddo.to) provider for CloudStream 4.5.2 using strictly Koddo's 14 official servers with multi-quality HLS/MP4 splitting, Proxy/Relay settings, ClipboardLogger, and auto-loaded 2 VI + 1 EN subtitles (OpenSubtitles & SubDL)"
