@@ -13,3 +13,6 @@ class EroticMvPlugin : Plugin() {
         openSettings = { ctx -> EmvPrefs.showSettings(ctx) }
     }
 }
+android {
+    namespace = "com.lagradost"
+}
