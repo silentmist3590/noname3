@@ -14,6 +14,7 @@ include(":Vidnet")
 include(":Vidzen")
 include(":TubiTV")
 include(":Koddo")
+include(":Emv")
 
 pluginManagement {
     repositories {
