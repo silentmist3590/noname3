@@ -1,8 +1,7 @@
-// Tăng số này mỗi lần cập nhật để CloudStream nhận bản mới
-version = 1
+version = 2
 
 cloudstream {
-    description = "EroticMV (eroticmv.com) — nhiều server/chất lượng, phụ đề từ trang + tự tải OpenSubtitles/SubDL (ưu tiên tiếng Việt). Nội dung 18+."
+    description = "EroticMV (eroticmv.com) — trích xuất trực tiếp VidoRev Base64 HLS/MP4, WebView vượt Cloudflare 403, Proxy/Relay, ClipboardLogger và tự động nạp 02 VI + 01 EN từ OpenSubtitles & SubDL. Nội dung 18+."
     authors = listOf("silentmist3590")
 
     /**
@@ -11,10 +10,12 @@ cloudstream {
      */
     status = 1
 
-    tvTypes = listOf("Movie","NSFW")
+    tvTypes = listOf("Movie", "NSFW")
+    requiresResources = false
     language = "vi"
     iconUrl = "https://www.google.com/s2/favicons?domain=eroticmv.com&sz=%size%"
 }
+
 android {
     namespace = "com.lagradost"
 }
