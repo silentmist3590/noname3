@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "Rophim (rophimz.to) provider for CloudStream 4.5.2 using strictly Rophim's own servers (Phụ đề / Thuyết Minh / Lồng Tiếng), multi-quality HLS splitting, WebView Cloudflare & Proxy/Relay bypass, ClipboardLogger, and auto-loaded 2 VI + 1 EN subtitles (OpenSubtitles & SubDL)"
