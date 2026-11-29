@@ -10,6 +10,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -184,13 +185,380 @@ class KoddoProvider : MainAPI() {
         }
     }
 
-    private fun koddoHeaders(referer: String = "$mainUrl/"): Map<String, String> = mapOf(
-        "User-Agent" to ua,
-        "Accept" to "application/json, text/html, */*;q=0.8",
-        "Accept-Language" to "en-US,en;q=0.9",
-        "Referer" to referer,
-        "Origin" to mainUrl
-    )
+    @Volatile
+    private var webViewUa: String? = null
+
+    @Volatile
+    private var preferWebView: Boolean = false
+
+    private val cfBypassLogOnce = AtomicBoolean(false)
+
+    private fun effectiveUa(): String {
+        webViewUa?.takeIf { it.isNotBlank() }?.let { return it }
+        val ctx = resolveAppContext()
+        if (ctx != null) {
+            val resolved = runCatching { WebSettings.getDefaultUserAgent(ctx) }.getOrNull()
+            if (!resolved.isNullOrBlank()) {
+                webViewUa = resolved
+                return resolved
+            }
+        }
+        return ua
+    }
+
+    private fun koddoHeaders(referer: String = "$mainUrl/en"): Map<String, String> {
+        val hdrs = LinkedHashMap<String, String>()
+        hdrs["User-Agent"] = effectiveUa()
+        hdrs["Accept"] = "application/json, text/plain, */*"
+        hdrs["Accept-Language"] = "en-US,en;q=0.9"
+        hdrs["Referer"] = referer
+        val cookie = runCatching { CookieManager.getInstance().getCookie(mainUrl) ?: "" }.getOrDefault("").trim()
+        if (cookie.isNotBlank()) {
+            hdrs["Cookie"] = cookie
+        }
+        return hdrs
+    }
+
+    private fun isCloudflareChallengeText(text: String): Boolean {
+        if (text.isBlank()) return false
+        val head = text.take(1600)
+        return head.contains("Just a moment", ignoreCase = true) ||
+            head.contains("cf-challenge", ignoreCase = true) ||
+            head.contains("__cf_chl_", ignoreCase = true) ||
+            head.contains("challenge-platform", ignoreCase = true) ||
+            head.contains("Attention Required", ignoreCase = true)
+    }
+
+    private class KoddoJsBridge(
+        private val onResult: (String, Int, String) -> Unit
+    ) {
+        @JavascriptInterface
+        fun deliver(reqId: String, status: Int, body: String) {
+            onResult(reqId, status, body)
+        }
+    }
+
+    private object KoddoWebSession {
+        private var sharedWv: WebView? = null
+        private var isWarmed: Boolean = false
+        private var isWarming: Boolean = false
+        private var lastWarmedAt: Long = 0L
+        private var lastWarmError: String = ""
+        private var idleDetachRunnable: Runnable? = null
+        private val warmWaiters = mutableListOf<(Boolean) -> Unit>()
+        private val pendingFetches = ConcurrentHashMap<String, (HttpFetchResult) -> Unit>()
+        private val reqSeq = AtomicInteger(0)
+
+        private fun scheduleIdleDetach(handler: Handler, wv: WebView) {
+            idleDetachRunnable?.let { handler.removeCallbacks(it) }
+            if (pendingFetches.isNotEmpty() || isWarming) return
+            val task = Runnable {
+                if (pendingFetches.isEmpty() && !isWarming) {
+                    runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+                }
+            }
+            idleDetachRunnable = task
+            handler.postDelayed(task, 3_000L)
+        }
+
+        private fun ensureAttachedOffscreen(handler: Handler, wv: WebView, width: Int = 1080, height: Int = 1920) {
+            idleDetachRunnable?.let { handler.removeCallbacks(it) }
+            runCatching { wv.onResume() }
+            runCatching { wv.resumeTimers() }
+            if (wv.parent == null) {
+                runCatching {
+                    CommonActivity.activity?.addContentView(wv, ViewGroup.LayoutParams(width, height))
+                }
+            }
+        }
+
+        private fun notifyWaiters(ok: Boolean) {
+            val copy = warmWaiters.toList()
+            warmWaiters.clear()
+            isWarming = false
+            copy.forEach { cb -> runCatching { cb(ok) } }
+        }
+
+        @SuppressLint("SetJavaScriptEnabled")
+        private fun ensureWarmedOnMain(
+            provider: KoddoProvider,
+            handler: Handler,
+            forceRefresh: Boolean,
+            onDone: (Boolean) -> Unit
+        ) {
+            val now = System.currentTimeMillis()
+            val existing = sharedWv
+            if (!forceRefresh && existing != null && isWarmed && (now - lastWarmedAt) < 5 * 60_000L) {
+                ensureAttachedOffscreen(handler, existing)
+                onDone(true)
+                return
+            }
+
+            warmWaiters.add(onDone)
+            if (isWarming) return
+
+            isWarming = true
+            isWarmed = false
+            lastWarmError = ""
+            idleDetachRunnable?.let { handler.removeCallbacks(it) }
+
+            if (forceRefresh || existing == null) {
+                runCatching {
+                    existing?.stopLoading()
+                    (existing?.parent as? ViewGroup)?.removeView(existing)
+                    existing?.destroy()
+                }
+                sharedWv = null
+            }
+
+            val ctx = provider.resolveAppContext()
+            if (ctx == null) {
+                lastWarmError = "no-context"
+                notifyWaiters(false)
+                return
+            }
+
+            try {
+                val w = 1080
+                val h = 1920
+                val wv = WebView(ctx).apply {
+                    isFocusable = false
+                    isFocusableInTouchMode = false
+                    isClickable = false
+                    alpha = 0f
+                    translationX = -4000f
+                }
+                sharedWv = wv
+
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+
+                wv.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    databaseEnabled = true
+                    javaScriptCanOpenWindowsAutomatically = false
+                    setSupportMultipleWindows(false)
+                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                }
+                val realUa = wv.settings.userAgentString
+                if (!realUa.isNullOrBlank()) {
+                    provider.webViewUa = realUa
+                }
+
+                wv.addJavascriptInterface(KoddoJsBridge { reqId, status, body ->
+                    pendingFetches.remove(reqId)?.invoke(HttpFetchResult(status, body))
+                    handler.post {
+                        sharedWv?.let { scheduleIdleDetach(handler, it) }
+                    }
+                }, "__koddoBridge")
+
+                val settled = AtomicBoolean(false)
+                var pollRunnable: Runnable? = null
+                var timeoutRunnable: Runnable? = null
+
+                fun completeWarm(ok: Boolean, reason: String = "") {
+                    if (!settled.compareAndSet(false, true)) return
+                    pollRunnable?.let { handler.removeCallbacks(it) }
+                    timeoutRunnable?.let { handler.removeCallbacks(it) }
+                    if (ok) {
+                        runCatching { CookieManager.getInstance().flush() }
+                        isWarmed = true
+                        lastWarmedAt = System.currentTimeMillis()
+                        provider.preferWebView = true
+                    } else {
+                        isWarmed = false
+                        lastWarmError = reason
+                        runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+                    }
+                    notifyWaiters(ok)
+                }
+
+                val readyCheckJs = """
+                    (function(){
+                        try {
+                            var t = document.title || '';
+                            var h = document.documentElement ? document.documentElement.innerHTML : '';
+                            var isCf = (t.indexOf('Just a moment') !== -1 ||
+                                t.indexOf('Attention Required') !== -1 ||
+                                t.indexOf('Cloudflare') !== -1 ||
+                                h.indexOf('cf-challenge') !== -1 ||
+                                h.indexOf('__cf_chl_') !== -1 ||
+                                h.indexOf('challenge-platform') !== -1);
+                            var hasSite = (document.documentElement && document.documentElement.getAttribute('data-site') === 'koddo') ||
+                                h.indexOf('data-site="koddo"') !== -1 ||
+                                h.indexOf('__next_f') !== -1;
+                            var ready = !isCf &&
+                                (document.readyState === 'interactive' || document.readyState === 'complete') &&
+                                hasSite && h.length > 400;
+                            return JSON.stringify({ ready: ready, cf: isCf, title: t.slice(0, 60), len: h.length });
+                        } catch (e) {
+                            return JSON.stringify({ ready: false, cf: false, title: 'err', len: 0 });
+                        }
+                    })();
+                """.trimIndent()
+
+                val poller = object : Runnable {
+                    override fun run() {
+                        if (settled.get()) return
+                        try {
+                            wv.evaluateJavascript(readyCheckJs) { resStr ->
+                                if (settled.get()) return@evaluateJavascript
+                                val raw = resStr?.trim()
+                                val unwrapped = if (raw != null && raw.startsWith("\"")) {
+                                    runCatching { JSONObject("{\"v\":$raw}").optString("v") }.getOrNull()
+                                } else raw
+                                val obj = unwrapped?.let { runCatching { JSONObject(it) }.getOrNull() }
+                                if (obj != null && obj.optBoolean("ready", false)) {
+                                    completeWarm(true)
+                                } else {
+                                    if (obj != null) {
+                                        lastWarmError = "title=${obj.optString("title")} cf=${obj.optBoolean("cf")} len=${obj.optInt("len")}"
+                                    }
+                                    handler.postDelayed(this, 450L)
+                                }
+                            }
+                        } catch (_: Exception) {
+                            handler.postDelayed(this, 450L)
+                        }
+                    }
+                }
+                pollRunnable = poller
+
+                wv.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                        val u = request?.url?.toString() ?: return null
+                        if (provider.blockedWebViewDomains.any { u.contains(it, true) }) {
+                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                        }
+                        return null
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        if (!settled.get()) {
+                            handler.post(poller)
+                        }
+                    }
+                }
+
+                val onTimeout = Runnable {
+                    completeWarm(false, lastWarmError.ifBlank { "warmup-timeout" })
+                }
+                timeoutRunnable = onTimeout
+
+                wv.measure(
+                    View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY)
+                )
+                wv.layout(0, 0, w, h)
+                ensureAttachedOffscreen(handler, wv, w, h)
+
+                handler.postDelayed(onTimeout, 12_000L)
+                handler.postDelayed(poller, 500L)
+                wv.loadUrl("${provider.mainUrl}/en")
+            } catch (e: Exception) {
+                lastWarmError = e.message ?: "wv-init-error"
+                notifyWaiters(false)
+            }
+        }
+
+        private fun dispatchJsFetch(
+            wv: WebView,
+            mainUrl: String,
+            reqId: String,
+            targetUrl: String
+        ) {
+            val fetchTarget = if (targetUrl.startsWith(mainUrl, true)) {
+                targetUrl.substring(mainUrl.length).ifEmpty { "/" }
+            } else {
+                targetUrl
+            }
+            val qId = JSONObject.quote(reqId)
+            val qUrl = JSONObject.quote(fetchTarget)
+            val js = """
+                (function(id, url){
+                    try {
+                        fetch(url, {
+                            method: 'GET',
+                            credentials: 'include',
+                            headers: { 'Accept': 'application/json, text/plain, */*' }
+                        }).then(function(r){
+                            return r.text().then(function(t){
+                                window.__koddoBridge.deliver(id, r.status || 0, t || '');
+                            });
+                        }).catch(function(err){
+                            window.__koddoBridge.deliver(id, 0, 'FETCH_ERR:' + String(err));
+                        });
+                    } catch(ex) {
+                        window.__koddoBridge.deliver(id, 0, 'JS_ERR:' + String(ex));
+                    }
+                })($qId, $qUrl);
+            """.trimIndent()
+            wv.evaluateJavascript(js, null)
+        }
+
+        suspend fun fetchUrl(
+            provider: KoddoProvider,
+            targetUrl: String,
+            timeoutMs: Long = 20_000L
+        ): HttpFetchResult {
+            return suspendCoroutine { cont ->
+                val handler = Handler(Looper.getMainLooper())
+                val done = AtomicBoolean(false)
+                var activeReqId: String? = null
+                var timeoutTask: Runnable? = null
+
+                fun finish(res: HttpFetchResult) {
+                    if (!done.compareAndSet(false, true)) return
+                    activeReqId?.let { pendingFetches.remove(it) }
+                    timeoutTask?.let { handler.removeCallbacks(it) }
+                    cont.resume(res)
+                }
+
+                timeoutTask = Runnable {
+                    finish(HttpFetchResult(403, lastWarmError))
+                }.also {
+                    handler.postDelayed(it, timeoutMs)
+                }
+
+                fun runAttempt(forceRefresh: Boolean, canRetryOn403: Boolean) {
+                    if (done.get()) return
+                    ensureWarmedOnMain(provider, handler, forceRefresh) { ok ->
+                        if (done.get()) return@ensureWarmedOnMain
+                        val wv = sharedWv
+                        if (!ok || wv == null) {
+                            finish(HttpFetchResult(403, lastWarmError))
+                            return@ensureWarmedOnMain
+                        }
+                        val reqId = reqSeq.incrementAndGet().toString()
+                        activeReqId = reqId
+                        pendingFetches[reqId] = { res ->
+                            if (!done.get()) {
+                                if (canRetryOn403 && (res.code == 403 || res.code == 0 || provider.isCloudflareChallengeText(res.text))) {
+                                    handler.post {
+                                        isWarmed = false
+                                        runAttempt(forceRefresh = true, canRetryOn403 = false)
+                                    }
+                                } else {
+                                    finish(res)
+                                }
+                            }
+                        }
+                        try {
+                            dispatchJsFetch(wv, provider.mainUrl, reqId, targetUrl)
+                        } catch (e: Exception) {
+                            pendingFetches.remove(reqId)
+                            finish(HttpFetchResult(0, e.message ?: ""))
+                        }
+                    }
+                }
+
+                handler.post {
+                    runAttempt(forceRefresh = false, canRetryOn403 = true)
+                }
+            }
+        }
+    }
 
     private data class HttpFetchResult(val code: Int, val text: String)
 
@@ -204,10 +572,30 @@ class KoddoProvider : MainAPI() {
         val relayUrl = if (useRelay) resolveRelayUrl() else ""
         val proxySpec = if (useProxy) resolveProxySpec() else ""
         val finalUrl = if (relayUrl.isNotBlank()) applyRelayIfConfigured(rawUrl) else rawUrl
+        val isKoddoApi = rawUrl.startsWith(mainUrl, ignoreCase = true)
 
         return try {
             if (relayUrl.isBlank() && proxySpec.isBlank()) {
+                if (isKoddoApi && preferWebView) {
+                    val wvRes = KoddoWebSession.fetchUrl(this, rawUrl, maxOf(timeoutSec * 1000L, 18_000L))
+                    if (wvRes.code in 200..299 && wvRes.text.trimStart().let { it.startsWith("{") || it.startsWith("[") }) {
+                        return wvRes
+                    }
+                }
+
                 val resp = app.get(finalUrl, headers = headers, timeout = timeoutSec)
+                if (isKoddoApi && (resp.code == 403 || resp.code == 429 || resp.code == 503 || isCloudflareChallengeText(resp.text))) {
+                    if (cfBypassLogOnce.compareAndSet(false, true)) {
+                        ClipboardLogger.logAndCopy(
+                            "CF Bypass",
+                            "Direct HTTP ${resp.code} -> kích hoạt WebView Session vượt Cloudflare cho koddo.to..."
+                        )
+                    }
+                    val wvRes = KoddoWebSession.fetchUrl(this, rawUrl, maxOf(timeoutSec * 1000L, 20_000L))
+                    if (wvRes.code in 200..299 || wvRes.text.isNotBlank()) {
+                        return wvRes
+                    }
+                }
                 HttpFetchResult(resp.code, resp.text)
             } else {
                 suspendCoroutine { cont ->
@@ -228,6 +616,10 @@ class KoddoProvider : MainAPI() {
                 }
             }
         } catch (e: Exception) {
+            if (isKoddoApi && relayUrl.isBlank() && proxySpec.isBlank()) {
+                val wvRes = KoddoWebSession.fetchUrl(this, rawUrl, maxOf(timeoutSec * 1000L, 18_000L))
+                if (wvRes.code in 200..299) return wvRes
+            }
             ClipboardLogger.logAndCopy("HTTP Err", "${rawUrl.take(90)} -> ${e.message}")
             HttpFetchResult(0, "")
         }
@@ -305,7 +697,8 @@ class KoddoProvider : MainAPI() {
         val res = httpGetUrl(apiUrl)
 
         if (res.code !in 200..299 || !res.text.trimStart().startsWith("{")) {
-            ClipboardLogger.logAndCopy("Browse Err", "HTTP ${res.code} -> $apiUrl")
+            val hint = res.text.replace(Regex("""\s+"""), " ").trim().take(90)
+            ClipboardLogger.logAndCopy("Browse Err", "HTTP ${res.code} -> $apiUrl${if (hint.isNotBlank()) " | $hint" else ""}")
             return newHomePageResponse(request.name, emptyList(), hasNext = false)
         }
 
@@ -332,7 +725,8 @@ class KoddoProvider : MainAPI() {
         val res = httpGetUrl(apiUrl)
 
         if (res.code !in 200..299 || !res.text.trimStart().startsWith("{")) {
-            ClipboardLogger.logAndCopy("Search Err", "HTTP ${res.code} -> $apiUrl")
+            val hint = res.text.replace(Regex("""\s+"""), " ").trim().take(90)
+            ClipboardLogger.logAndCopy("Search Err", "HTTP ${res.code} -> $apiUrl${if (hint.isNotBlank()) " | $hint" else ""}")
             return emptyList()
         }
 
@@ -376,7 +770,8 @@ class KoddoProvider : MainAPI() {
         }
         val res = httpGetUrl(detailEndpoint)
         if (res.code !in 200..299 || !res.text.trimStart().startsWith("{")) {
-            ClipboardLogger.logAndCopy("Load Err", "HTTP ${res.code} -> $detailEndpoint")
+            val hint = res.text.replace(Regex("""\s+"""), " ").trim().take(90)
+            ClipboardLogger.logAndCopy("Load Err", "HTTP ${res.code} -> $detailEndpoint${if (hint.isNotBlank()) " | $hint" else ""}")
             throw ErrorLoadingException("Không tải được chi tiết phim từ Koddo (HTTP ${res.code}).")
         }
 
@@ -1111,11 +1506,19 @@ class KoddoProvider : MainAPI() {
             "${u.protocol}://${u.host}"
         }.getOrDefault(mainUrl)
 
-        val hdrCandidates = listOf(
-            mapOf("User-Agent" to ua, "Referer" to referer, "Origin" to origin, "Accept" to "*/*"),
-            mapOf("User-Agent" to ua, "Referer" to "$mainUrl/", "Origin" to mainUrl, "Accept" to "*/*"),
-            mapOf("User-Agent" to ua, "Accept" to "*/*")
-        ).distinct()
+        val browserUa = effectiveUa()
+        val koddoCookie = if (rawUrl.startsWith(mainUrl, true) || referer.startsWith(mainUrl, true)) {
+            runCatching { CookieManager.getInstance().getCookie(mainUrl) ?: "" }.getOrDefault("")
+        } else ""
+
+        val hdrCandidates = mutableListOf<Map<String, String>>().apply {
+            val h1 = linkedMapOf("User-Agent" to browserUa, "Referer" to referer, "Origin" to origin, "Accept" to "*/*")
+            if (koddoCookie.isNotBlank()) h1["Cookie"] = koddoCookie
+            add(h1)
+            add(mapOf("User-Agent" to ua, "Referer" to referer, "Origin" to origin, "Accept" to "*/*"))
+            add(mapOf("User-Agent" to browserUa, "Referer" to "$mainUrl/", "Origin" to mainUrl, "Accept" to "*/*"))
+            add(mapOf("User-Agent" to browserUa, "Accept" to "*/*"))
+        }.distinct()
 
         val isMp4 = Regex("""\.mp4(\?|$|#)""", RegexOption.IGNORE_CASE).containsMatchIn(rawUrl)
         val client = getOkHttpClient(resolveProxySpec())
@@ -1200,7 +1603,9 @@ class KoddoProvider : MainAPI() {
                         mediaPlaybackRequiresUserGesture = false
                         javaScriptCanOpenWindowsAutomatically = false
                         setSupportMultipleWindows(false)
-                        userAgentString = ua
+                        if (!pageUrl.startsWith(mainUrl, true)) {
+                            userAgentString = ua
+                        }
                         mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     }
 
