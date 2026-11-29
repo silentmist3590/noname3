@@ -15,6 +15,7 @@ include(":Vidzen")
 include(":TubiTV")
 include(":Koddo")
 include(":Emv")
+include(":Rophim")
 
 pluginManagement {
     repositories {
