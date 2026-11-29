@@ -13,7 +13,7 @@ include(":Vidlux")
 include(":Vidnet")
 include(":Vidzen")
 include(":TubiTV")
-
+include(":Koddo")
 
 pluginManagement {
     repositories {
