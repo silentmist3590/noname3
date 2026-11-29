@@ -11,7 +11,7 @@ cloudstream {
      */
     status = 1
 
-    tvTypes = listOf("Movies","NSFW")
+    tvTypes = listOf("Movie","NSFW")
     language = "vi"
     iconUrl = "https://www.google.com/s2/favicons?domain=eroticmv.com&sz=%size%"
 }
