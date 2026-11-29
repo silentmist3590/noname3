@@ -281,8 +281,8 @@ class TubiTVProvider : MainAPI() {
     }
 
     private fun buildItemUrl(typeCode: String, id: String, title: String, year: Int?): String {
-        val kind = if (typeCode == "s" || typeCode.equals("series", true)) "s" else "v"
-        return "tubi:$kind:$id:${year ?: 0}:${slugify(title)}"
+        val path = if (typeCode == "s" || typeCode.equals("series", true)) "series" else "movies"
+        return "$mainUrl/$path/$id/${slugify(title)}"
     }
 
     private fun jsonToSearchResponse(obj: JSONObject): SearchResponse? {
@@ -442,23 +442,24 @@ class TubiTVProvider : MainAPI() {
     )
 
     private fun parseTubiRef(input: String): TubiRef? {
-        if (input.startsWith("tubi:")) {
-            val parts = input.split(":")
-            return when (parts.getOrNull(1)) {
+        Regex("""tubi:(v|s|ep):([^/?#\s]+)""").find(input)?.let { m ->
+            val kindToken = m.groupValues[1]
+            val rest = m.groupValues[2].split(":")
+            return when (kindToken) {
                 "ep" -> TubiRef(
                     kind = "v",
-                    id = parts.getOrNull(2) ?: return null,
-                    titleHint = parts.getOrNull(3) ?: "",
-                    season = parts.getOrNull(4)?.toIntOrNull(),
-                    episode = parts.getOrNull(5)?.toIntOrNull(),
-                    year = parts.getOrNull(6)?.toIntOrNull()?.takeIf { it > 1900 },
-                    slug = slugify(parts.getOrNull(3) ?: "episode")
+                    id = rest.getOrNull(0) ?: return null,
+                    titleHint = rest.getOrNull(1) ?: "",
+                    season = rest.getOrNull(2)?.toIntOrNull(),
+                    episode = rest.getOrNull(3)?.toIntOrNull(),
+                    year = rest.getOrNull(4)?.toIntOrNull()?.takeIf { it > 1900 },
+                    slug = slugify(rest.getOrNull(1) ?: "episode")
                 )
                 "s", "v" -> TubiRef(
-                    kind = parts[1],
-                    id = parts.getOrNull(2) ?: return null,
-                    year = parts.getOrNull(3)?.toIntOrNull()?.takeIf { it > 1900 },
-                    slug = parts.getOrNull(4) ?: "watch"
+                    kind = kindToken,
+                    id = rest.getOrNull(0) ?: return null,
+                    year = rest.getOrNull(1)?.toIntOrNull()?.takeIf { it > 1900 },
+                    slug = rest.getOrNull(2) ?: "watch"
                 )
                 else -> null
             }
@@ -471,30 +472,57 @@ class TubiTVProvider : MainAPI() {
     }
 
     private suspend fun fetchTubiContentJson(ref: TubiRef): JSONObject? {
-        val apiRes = httpGetTubi("$mainUrl/oz/videos/${ref.id}/content")
-        if (apiRes.isGeoBlocked) {
-            ClipboardLogger.logAndCopy("GeoBlock", "TubiTV chặn IP khi tải chi tiết ID=${ref.id} (HTTP ${apiRes.code}).")
-            return null
-        }
-        if (apiRes.code in 200..299 && apiRes.text.trimStart().startsWith("{")) {
-            val j = runCatching { JSONObject(apiRes.text) }.getOrNull()
-            if (j != null && (j.has("id") || j.has("title"))) return j
+        for (apiUrl in listOf(
+            "$mainUrl/oz/videos/${ref.id}/content",
+            "$mainUrl/oz/videos/${ref.id}/content?platform=web"
+        )) {
+            val apiRes = httpGetTubi(apiUrl)
+            if (apiRes.isGeoBlocked) {
+                ClipboardLogger.logAndCopy("GeoBlock", "TubiTV chặn IP khi tải chi tiết ID=${ref.id} (HTTP ${apiRes.code}).")
+                return null
+            }
+            if (apiRes.code in 200..299 && apiRes.text.trimStart().startsWith("{")) {
+                val j = runCatching { JSONObject(apiRes.text) }.getOrNull()
+                if (j != null && (j.has("id") || j.has("title"))) return j
+            } else {
+                ClipboardLogger.logAndCopy("ContentAPI", "HTTP ${apiRes.code} -> $apiUrl")
+            }
         }
 
-        val webPath = if (ref.kind == "s") "series/${ref.id}/${ref.slug}" else "movies/${ref.id}/${ref.slug}"
-        val htmlRes = httpGetTubi("$mainUrl/$webPath")
-        if (htmlRes.isGeoBlocked) {
-            ClipboardLogger.logAndCopy("GeoBlock", "TubiTV chặn IP tại /$webPath (HTTP ${htmlRes.code}).")
-            return null
+        val pathsToTry = if (ref.kind == "s") {
+            listOf("series/${ref.id}/${ref.slug}", "movies/${ref.id}/${ref.slug}")
+        } else {
+            listOf("movies/${ref.id}/${ref.slug}", "tv-shows/${ref.id}/${ref.slug}", "series/${ref.id}/${ref.slug}")
         }
-        if (htmlRes.code in 200..299) {
-            return extractWindowDataJson(htmlRes.text)?.optJSONObject("video")?.optJSONObject("byId")?.optJSONObject(ref.id)
+        for (webPath in pathsToTry) {
+            val htmlRes = httpGetTubi("$mainUrl/$webPath")
+            if (htmlRes.isGeoBlocked) {
+                ClipboardLogger.logAndCopy("GeoBlock", "TubiTV chặn IP tại /$webPath (HTTP ${htmlRes.code}).")
+                return null
+            }
+            if (htmlRes.code in 200..299) {
+                val byId = extractWindowDataJson(htmlRes.text)?.optJSONObject("video")?.optJSONObject("byId")
+                byId?.optJSONObject(ref.id)?.let { return it }
+                if (byId != null) {
+                    val keys = byId.keys()
+                    while (keys.hasNext()) {
+                        val candidate = byId.optJSONObject(keys.next())
+                        if (candidate?.optString("id") == ref.id) return candidate
+                    }
+                }
+            } else {
+                ClipboardLogger.logAndCopy("ContentHTML", "HTTP ${htmlRes.code} -> /$webPath")
+            }
         }
         return null
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val ref = parseTubiRef(url) ?: return null
+        ClipboardLogger.logAndCopy("Load", "Đang mở: $url")
+        val ref = parseTubiRef(url) ?: run {
+            ClipboardLogger.logAndCopy("Load Err", "Không parse được URL: $url")
+            return null
+        }
         val json = fetchTubiContentJson(ref)
             ?: throw ErrorLoadingException("Không tải được dữ liệu từ TubiTV (kiểm tra VPN US/CA hoặc Proxy trong Cài đặt).")
 
@@ -540,7 +568,10 @@ class TubiTVProvider : MainAPI() {
             val seasonsArr = json.optJSONArray("children") ?: JSONArray()
             for (sIdx in 0 until seasonsArr.length()) {
                 val seasonObj = seasonsArr.optJSONObject(sIdx) ?: continue
-                val seasonNum = seasonObj.optString("id", "${sIdx + 1}").toIntOrNull() ?: (sIdx + 1)
+                val seasonTitle = seasonObj.optString("title", "")
+                val seasonNum = Regex("""(\d+)""").find(seasonTitle)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?: seasonObj.optString("id", "").toIntOrNull()?.takeIf { it in 1..99 }
+                    ?: (sIdx + 1)
                 val epArr = seasonObj.optJSONArray("children") ?: JSONArray()
                 for (eIdx in 0 until epArr.length()) {
                     val epObj = epArr.optJSONObject(eIdx) ?: continue
