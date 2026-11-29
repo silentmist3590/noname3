@@ -115,7 +115,7 @@ class RophimProvider : MainAPI() {
         "path:/quoc-gia/han-quoc" to "Rophim • Phim Hàn Quốc",
         "path:/quoc-gia/trung-quoc" to "Rophim • Phim Trung Quốc",
         "path:/quoc-gia/au-my" to "Rophim • Phim Âu Mỹ",
-        "path:/quoc-gia/viet-nam" to "Rophim • Phim Việt Nam"
+        "path:/the-loai/phim-18" to "Rophim • Phim 18+"
     )
 
     // =========================================================================
