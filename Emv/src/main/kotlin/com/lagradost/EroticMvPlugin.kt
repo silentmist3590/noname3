@@ -8,9 +8,8 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class EroticMvPlugin : Plugin() {
     override fun load(context: Context) {
         EmvLog.init(context)
-        EmvPrefs.ctx = context.applicationContext
+        EmvPrefs.init(context)
         registerMainAPI(EroticMvProvider())
         openSettings = { ctx -> EmvPrefs.showSettings(ctx) }
     }
 }
-
