@@ -15,3 +15,6 @@ cloudstream {
     language = "vi"
     iconUrl = "https://www.google.com/s2/favicons?domain=eroticmv.com&sz=%size%"
 }
+android {
+    namespace = "com.lagradost"
+}
