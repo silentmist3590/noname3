@@ -3,47 +3,106 @@ package com.lagradost
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.lagradost.cloudstream3.CommonActivity
 
+/**
+ * ClipboardLogger tối ưu cho TV Android 7 (API 24) RAM 1GB:
+ * - Đồng bộ buffer ArrayDeque<String> với khóa lock.
+ * - Debounce 600ms qua Handler(Looper.getMainLooper()) — không bao giờ gọi ClipboardManager từ luồng nền.
+ * - Giới hạn 14.000 ký tự (Binder-safe, loại bỏ TransactionTooLargeException).
+ */
 object ClipboardLogger {
     private const val TAG = "SuperembedLogger"
-    private val logBuilder = StringBuilder()
+    private const val MAX_LINES = 150
+    private const val MAX_CLIP_CHARS = 14_000
+    private const val DEBOUNCE_MS = 600L
 
-    private fun getContext(): Context? {
-        return try { CommonActivity.activity } catch (e: Throwable) { null }
+    private val lock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val lines = ArrayDeque<String>(MAX_LINES + 8)
+    @Volatile
+    private var flushScheduled = false
+
+    fun appContext(): Context? = try {
+        CommonActivity.activity?.applicationContext ?: CommonActivity.activity
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun trimBuffer() {
+        while (lines.size > MAX_LINES) {
+            lines.removeFirst()
+        }
+    }
+
+    private fun trimClipText(raw: String): String {
+        if (raw.length <= MAX_CLIP_CHARS) return raw
+        val head = raw.take(400)
+        val tail = raw.takeLast(MAX_CLIP_CHARS - head.length - 32)
+        return "$head\n... [truncated] ...\n$tail"
     }
 
     fun logAndCopy(title: String, message: String) {
-        // Nối thêm log mới vào biến lưu trữ
-        logBuilder.append("=== [$title] ===\n$message\n\n")
-        
-        // Giới hạn độ dài để không bị tràn RAM (khoảng 5000 ký tự)
-        if (logBuilder.length > 5000) {
-            logBuilder.delete(0, logBuilder.length - 5000)
-        }
-
-        val fullLog = logBuilder.toString()
-        Log.d(TAG, fullLog)
-
-        try {
-            val ctx = getContext() ?: return
-            val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = ClipData.newPlainText("Plugin Log", fullLog)
-            clipboard.setPrimaryClip(clip)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to copy to clipboard", e)
+        val entry = "[$title] $message"
+        Log.d(TAG, entry)
+        synchronized(lock) {
+            lines.addLast("=== [$title] ===\n$message")
+            trimBuffer()
+            if (!flushScheduled) {
+                flushScheduled = true
+                mainHandler.postDelayed({ flushNow() }, DEBOUNCE_MS)
+            }
         }
     }
 
-    fun reset() {
-        logBuilder.setLength(0) // Xoá sạch bộ nhớ log cũ
-        try {
-            val ctx = getContext() ?: return
-            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("", ""))
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to reset clipboard: ${e.message}")
+    fun stage(title: String, message: String) = logAndCopy(title, message)
+
+    fun error(title: String, message: String, err: Throwable? = null) {
+        val detail = if (err != null) "$message | ${err.javaClass.simpleName}: ${err.message}" else message
+        logAndCopy("ERR/$title", detail)
+    }
+
+    fun flushNow() {
+        val payload = synchronized(lock) {
+            flushScheduled = false
+            if (lines.isEmpty()) return
+            trimClipText(lines.joinToString("\n"))
+        }
+        val push = Runnable {
+            try {
+                val ctx = appContext() ?: return@Runnable
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@Runnable
+                cm.setPrimaryClip(ClipData.newPlainText("Plugin Log", payload))
+            } catch (e: Throwable) {
+                Log.w(TAG, "Clipboard flush skipped: ${e.message}")
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            push.run()
+        } else {
+            mainHandler.post(push)
+        }
+    }
+
+    fun reset(header: String = "") {
+        synchronized(lock) {
+            lines.clear()
+            if (header.isNotBlank()) {
+                lines.addLast("=== $header ===")
+            }
+            flushScheduled = false
+        }
+        mainHandler.removeCallbacksAndMessages(null)
+        mainHandler.post {
+            try {
+                val ctx = appContext() ?: return@post
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@post
+                cm.setPrimaryClip(ClipData.newPlainText("Plugin Log", header))
+            } catch (_: Throwable) {
+            }
         }
     }
 }
