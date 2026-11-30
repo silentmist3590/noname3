@@ -255,7 +255,7 @@ private object MovieuniverseDns {
  * - Sắp xếp ưu tiên tuyệt đối: Tiếng Việt (vi) -> Tiếng Anh (en).
  */
 private object MovieuniverseSubtitles {
-    private const val SUBDL_API_KEY = ""
+    private const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
     private const val SOURCE_TIMEOUT_MS = 8500L
     private const val MAX_ARCHIVE_BYTES = 2_097_152
     private const val TARGET_OS_VI = 2
