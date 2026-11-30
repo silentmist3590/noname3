@@ -6,14 +6,42 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.lagradost.cloudstream3.CommonActivity
 
-/** Logger cho MoviesPro: ghi log vào bộ nhớ đệm và copy toàn bộ vào clipboard sau mỗi dòng. */
+/**
+ * Logger tự động copy Clipboard tối ưu cho MoviesPro trên Android TV 7 (RAM 1GB):
+ * - Đồng bộ hóa ArrayDeque với khóa lock.
+ * - Debounce 600ms qua duy nhất 1 Handler(Looper.getMainLooper()) & giới hạn 14KB Binder-safe.
+ * - Tránh TransactionTooLargeException và giật khung hình trên TV Quad-core 1GB RAM.
+ */
 object MoviesProClipboardLogger {
     private const val TAG = "MoviesProLogger"
-    private const val MAX_CHARS = 60_000
-    private val buffer = StringBuilder()
+    private const val CLIP_LABEL = "MoviesPro Log"
+    private const val MAX_LINES = 150
+    private const val MAX_LINE_LEN = 260
+    private const val MAX_CLIP_CHARS = 14_000
+    private const val DEBOUNCE_MS = 600L
 
-    private fun appContext(): Context? {
+    @Volatile
+    var autoCopyEnabled: Boolean = true
+
+    private val lock = Any()
+    private val buffer = ArrayDeque<String>(MAX_LINES + 4)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var flushScheduled = false
+
+    private val flushRunnable = Runnable {
+        val text: String
+        synchronized(lock) {
+            flushScheduled = false
+            if (!autoCopyEnabled || buffer.isEmpty()) return@Runnable
+            text = buildBoundedLocked()
+        }
+        writeClipboardOnMain(text)
+    }
+
+    fun appContext(): Context? {
+        CommonActivity.activity?.let { return it.applicationContext }
         try {
             val at = Class.forName("android.app.ActivityThread")
             val app = at.getMethod("currentApplication").invoke(null) as? Context
@@ -32,40 +60,87 @@ object MoviesProClipboardLogger {
         return null
     }
 
-    @Synchronized
     fun reset(title: String = "") {
-        buffer.setLength(0)
-        if (title.isNotBlank()) stage("START", title)
+        synchronized(lock) {
+            mainHandler.removeCallbacks(flushRunnable)
+            flushScheduled = false
+            buffer.clear()
+        }
+        if (title.isNotBlank()) {
+            stage("START", title)
+        } else if (autoCopyEnabled) {
+            mainHandler.post { writeClipboardOnMain("") }
+        }
     }
 
-    @Synchronized
     fun stage(title: String, message: String) {
-        val entry = "=== [$title] ===\n$message\n"
-        Log.d(TAG, entry)
-        buffer.append(entry).append('\n')
-        if (buffer.length > MAX_CHARS) buffer.delete(0, buffer.length - MAX_CHARS)
-        copy()
+        logAndCopy(title, message)
     }
 
-    @Synchronized
-    fun error(title: String, message: String, e: Throwable? = null) {
-        stage("ERROR $title", message + (if (e != null) "\n" + e.stackTraceToString().take(1200) else ""))
-    }
+    fun logAndCopy(tag: String, message: String) {
+        val cleanMsg = message.replace("\r\n", " | ").replace("\n", " | ").trim()
+        val safeMsg = if (cleanMsg.length > MAX_LINE_LEN) cleanMsg.take(MAX_LINE_LEN) + "…" else cleanMsg
+        val line = "[$tag] $safeMsg"
+        Log.d(TAG, line)
+        if (!autoCopyEnabled) return
 
-    private fun copy() {
-        val text = buffer.toString()
-        try {
-            val context = appContext() ?: return
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            Handler(Looper.getMainLooper()).post {
-                try {
-                    clipboard.setPrimaryClip(ClipData.newPlainText("MoviesPro Log", text))
-                } catch (t: Throwable) {
-                    Log.e(TAG, "Failed to copy to clipboard", t)
-                }
+        synchronized(lock) {
+            if (buffer.size >= MAX_LINES) buffer.removeAt(0)
+            buffer.addLast(line)
+            if (!flushScheduled) {
+                flushScheduled = true
+                mainHandler.postDelayed(flushRunnable, DEBOUNCE_MS)
             }
+        }
+    }
+
+    fun error(title: String, message: String, e: Throwable? = null) {
+        val detail = if (e != null) "$message | ${e.javaClass.simpleName}: ${e.message}" else message
+        stage("ERROR $title", detail)
+    }
+
+    fun flushNow() {
+        val text: String
+        synchronized(lock) {
+            mainHandler.removeCallbacks(flushRunnable)
+            flushScheduled = false
+            if (!autoCopyEnabled || buffer.isEmpty()) return
+            text = buildBoundedLocked()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            writeClipboardOnMain(text)
+        } else {
+            mainHandler.post { writeClipboardOnMain(text) }
+        }
+    }
+
+    private fun buildBoundedLocked(): String {
+        val lines = buffer.toList()
+        var startIdx = 0
+        var total = 0
+        for (i in lines.indices.reversed()) {
+            val len = lines[i].length + 1
+            if (total + len > MAX_CLIP_CHARS) {
+                startIdx = i + 1
+                break
+            }
+            total += len
+        }
+        val sb = StringBuilder(total.coerceAtLeast(256))
+        for (i in startIdx until lines.size) {
+            if (sb.isNotEmpty()) sb.append('\n')
+            sb.append(lines[i])
+        }
+        return sb.toString()
+    }
+
+    private fun writeClipboardOnMain(text: String) {
+        val ctx = CommonActivity.activity ?: appContext() ?: return
+        try {
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+            cm.setPrimaryClip(ClipData.newPlainText(CLIP_LABEL, text))
         } catch (t: Throwable) {
-            Log.e(TAG, "Failed to copy to clipboard", t)
+            Log.e(TAG, "Clipboard write error: ${t.message}")
         }
     }
 }
