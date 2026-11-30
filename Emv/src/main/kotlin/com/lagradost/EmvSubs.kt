@@ -33,7 +33,7 @@ object EmvPrefs {
     const val FILE = "emv_plugin"
     const val KEY_RELAY_URL = "emv_relay_url"
     const val KEY_PROXY_ADDR = "emv_proxy_addr"
-    const val KEY_SUBDL_API = "subdl_key"
+    const val KEY_SUBDL_API = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
     const val KEY_LANGS = "langs"
 
     fun init(context: Context) {
