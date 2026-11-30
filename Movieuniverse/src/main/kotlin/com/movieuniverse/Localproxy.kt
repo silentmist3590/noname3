@@ -10,19 +10,24 @@ import java.net.Socket
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
- * Proxy cục bộ 127.0.0.1. Trình phát chỉ nói chuyện với proxy này:
- *  - /play.m3u8?ref=..&t=..&e=..&o=.. : proxy tự xin link phát MỚI lúc bấm phát (link của site hết hạn rất nhanh),
- *    tải playlist, viết lại URL trong playlist để mọi request đều đi qua proxy.
- *  - /p.m3u8?u=.. (playlist) và /seg?u=.. (phân đoạn): tải với đúng header; phân đoạn bị ngụy trang
- *    (ảnh PNG...) được cắt phần đầu thừa để còn MPEG-TS chuẩn (byte 0x47).
+ * Proxy cục bộ 127.0.0.1 tối ưu cho Android TV 7 (RAM 1GB):
+ * - Dùng FixedThreadPool(4) thay cho Thread { }.start() không giới hạn, tránh OOM/nghẽn CPU khi tải nhiều phân đoạn HLS.
+ * - Giới hạn Cache token tối đa 32 mục, socket timeout 30s, tự đóng luồng an toàn.
  */
 object LocalProxy {
     @Volatile private var server: ServerSocket? = null
+    @Volatile private var pool: ExecutorService? = null
     @Volatile var ua: String = ""
     @Volatile var referer: String = ""
     @Volatile private var logged = 0
+
+    private const val MAX_CACHE_SIZE = 32
+    private val cache = ConcurrentHashMap<String, Pair<Long, String>>()
 
     private fun log(msg: String) {
         if (logged++ < 60) ClipboardLogger.logAndCopy("ProxyReq", msg)
@@ -30,22 +35,29 @@ object LocalProxy {
 
     fun port(): Int = synchronized(this) {
         server?.let { return it.localPort }
-        val s = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val s = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+        val exec = Executors.newFixedThreadPool(4) { r ->
+            Thread(r, "Movieuniverse-Proxy").apply { isDaemon = true }
+        }
         server = s
+        pool = exec
         Thread {
             while (!s.isClosed) {
                 try {
                     val c = s.accept()
-                    Thread { handle(c) }.apply { isDaemon = true }.start()
+                    exec.execute { handle(c) }
                 } catch (_: Throwable) {
                 }
             }
-        }.apply { isDaemon = true }.start()
+        }.apply {
+            name = "Movieuniverse-ProxyAccept"
+            isDaemon = true
+            start()
+        }
         s.localPort
     }
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
-
     private fun isPlaylistUrl(u: String) = u.contains(".m3u8", true) || u.contains("_stream") || u.contains("cap.php")
 
     fun wrap(url: String, playlist: Boolean = isPlaylistUrl(url)): String =
@@ -84,7 +96,6 @@ object LocalProxy {
 
     private class R(val code: Int, val ct: String, val url: String, val bytes: ByteArray)
 
-    /** Tải bằng chính OkHttp của CloudStream (cùng kiểu kết nối với app.get, site không chặn như HttpURLConnection). */
     private fun fetch(url: String, headers: Map<String, String>): R {
         val rb = okhttp3.Request.Builder().url(url)
         headers.forEach { (k, v) -> rb.header(k, v) }
@@ -92,8 +103,6 @@ object LocalProxy {
             return R(r.code, r.header("Content-Type") ?: "application/octet-stream", r.request.url.toString(), r.body?.bytes() ?: ByteArray(0))
         }
     }
-
-    private val cache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
 
     private fun jsonAfter(html: String, marker: String): JSONObject? {
         val i = html.indexOf(marker)
@@ -114,6 +123,20 @@ object LocalProxy {
             }
         }
         return null
+    }
+
+    private fun putCache(key: String, value: String) {
+        if (cache.size >= MAX_CACHE_SIZE) {
+            val now = System.currentTimeMillis()
+            val it = cache.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (now - e.value.first > 15_000L || cache.size >= MAX_CACHE_SIZE) {
+                    it.remove()
+                }
+            }
+        }
+        cache[key] = System.currentTimeMillis() to value
     }
 
     private fun mint(p: Map<String, String>): String? {
@@ -142,7 +165,10 @@ object LocalProxy {
                 val idx = p["i"]?.toIntOrNull()
                 if (idx != null && idx in 0 until servers.length()) ref = servers.optJSONObject(idx)?.optString("ref")
             }
-            if (ref == null) { log("server not found: name=$key count=${servers?.length()} names=${(0 until (servers?.length() ?: 0)).joinToString(",") { servers!!.optJSONObject(it)?.optString("name").orEmpty() }}"); return null }
+            if (ref == null) {
+                log("server not found: name=$key count=${servers?.length()}")
+                return null
+            }
             for (attempt in 0..1) {
                 val u = "$origin/api.php?a=play&ref=${enc(ref)}&t=${enc(t)}" + (if (attempt > 0) "&fresh=1" else "")
                 val r = fetch(u, mapOf("User-Agent" to ua, "Referer" to embed, "Accept" to "application/json, */*"))
@@ -150,7 +176,7 @@ object LocalProxy {
                 val m = Regex("\"url\"\\s*:\\s*\"([^\"]+)\"").find(body)
                 if (m != null) {
                     val res = abs(embed, m.groupValues[1].replace("\\/", "/"))
-                    cache[ck] = System.currentTimeMillis() to res
+                    putCache(ck, res)
                     return res
                 }
                 log("mint fail code=${r.code} ${body.take(100)}")
@@ -164,12 +190,14 @@ object LocalProxy {
 
     private fun handle(c: Socket) {
         try {
-            c.soTimeout = 60_000
+            c.soTimeout = 30_000
             val inp = BufferedReader(InputStreamReader(c.getInputStream()))
             val first = inp.readLine() ?: return
-            while (true) {
+            var hLines = 0
+            while (hLines < 64) {
                 val l = inp.readLine() ?: break
                 if (l.isEmpty()) break
+                hLines++
             }
             val raw = first.split(" ").getOrNull(1) ?: return
             val out = c.getOutputStream()
@@ -206,7 +234,6 @@ object LocalProxy {
                 out.flush()
                 return
             }
-            // Phân đoạn: cắt phần đầu ngụy trang để còn MPEG-TS chuẩn
             val off = tsOffset(bytes)
             val isMp4 = bytes.size > 8 && String(bytes, 4, 4, Charsets.ISO_8859_1) == "ftyp"
             val data = if (off > 0) bytes.copyOfRange(off, bytes.size) else bytes
