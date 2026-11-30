@@ -23,6 +23,23 @@ object LocalHlsProxy {
         .followSslRedirects(true)
         .build()
 
+    private val plPool = java.util.concurrent.Executors.newFixedThreadPool(4) { r -> Thread(r).apply { isDaemon = true } }
+    private val plCache = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.Future<String?>>()
+
+    private fun prefetchPlaylist(url: String) {
+        if (plCache.containsKey(url)) return
+        plCache[url] = plPool.submit<String?> {
+            try {
+                val rb = Request.Builder().url(url).get()
+                defaultHeaders.forEach { (k, v) -> rb.header(k, v) }
+                fastClient.newCall(rb.build()).execute().use { r ->
+                    val t = if (r.isSuccessful) r.body?.string() else null
+                    if (t != null && t.trimStart('\uFEFF', ' ', '\r', '\n').startsWith("#EXTM3U")) t else null
+                }
+            } catch (_: Throwable) { null }
+        }
+    }
+
     @Volatile private var retryLogged = 0
     @Volatile private var logCount = 0
     @Volatile private var segLogged = 0
@@ -86,6 +103,7 @@ object LocalHlsProxy {
                     }
                 }
 
+                val reqStart = System.currentTimeMillis()
                 val parts = requestLine.split(" ")
                 if (parts.size < 2) return
                 val method = parts[0]
@@ -123,6 +141,20 @@ object LocalHlsProxy {
                 if (rangeStart >= 0) {
                     val rangeStr = if (rangeEnd >= 0) "bytes=$rangeStart-$rangeEnd" else "bytes=$rangeStart-"
                     reqBuilder.header("Range", rangeStr)
+                }
+
+                // Playlist con đã được tải sẵn?
+                plCache.remove(remoteUrl)?.let { f ->
+                    val cached = try { f.get(15, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) { null }
+                    if (cached != null) {
+                        val bytes = rewriteM3u8(cached, remoteUrl).toByteArray(Charsets.UTF_8)
+                        val out = socket.getOutputStream()
+                        out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${bytes.size}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n".toByteArray())
+                        if (!method.equals("HEAD", true)) out.write(bytes)
+                        out.flush()
+                        if (playlistLogged++ < 7) ClipboardLogger.logAndCopy("PLAYLIST", "từ bộ nhớ đệm, ${cached.length} ký tự, trả sau ${System.currentTimeMillis() - reqStart}ms")
+                        return
+                    }
                 }
 
                 // Link vidzen.fun/api/stream/... chuyển hướng tới một máy chủ (workers.dev) ngẫu nhiên; có máy chủ chậm/chết
@@ -166,7 +198,7 @@ object LocalHlsProxy {
                     if (logCount++ < 40 && !isM3u8) {
                         ClipboardLogger.logAndCopy(
                             "PX",
-                            "$method code=$code ct=${response.header("Content-Type")} len=${response.header("Content-Length")} " +
+                            "$method code=$code ttfb=${System.currentTimeMillis() - reqStart}ms ct=${response.header("Content-Type")} len=${response.header("Content-Length")} " +
                                 "range=$rangeStart..$rangeEnd m3u8=$isM3u8 head=${peek.take(6).joinToString("") { "%02x".format(it) }} url=${remoteUrl.take(110)}"
                         )
                     }
@@ -243,11 +275,17 @@ object LocalHlsProxy {
                             val flags = listOf("encv", "enca", "tenc", "cenc", "cbcs", "pssh", "avc1", "hvc1", "hev1", "mp4a", "av01", "vp09", "moov", "trex").filter { raw.contains(it) }
                             ClipboardLogger.logAndCopy("SEG", "box=$box off=$off ct=$outCt n=$n boxes=[$boxes] has=$flags head=${first.take(24).joinToString("") { "%02x".format(it) }}")
                         }
-                        out.write("HTTP/1.1 200 OK\r\nContent-Type: $outCt\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n".toByteArray())
+                        // Có Content-Length của máy chủ gốc thì báo cho trình phát biết: nếu bị cắt giữa chừng nó sẽ phát hiện và tải lại
+                        // (trước đây đoạn bị cắt vẫn coi là hợp lệ -> hình/tiếng hỏng, đứng hình)
+                        val upLen = response.header("Content-Length")?.toLongOrNull() ?: body.contentLength().takeIf { it >= 0 }
+                        val clHeader = if (upLen != null && upLen >= off) "Content-Length: ${upLen - off}\r\n" else ""
+                        out.write("HTTP/1.1 200 OK\r\nContent-Type: $outCt\r\n${clHeader}Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n".toByteArray())
                         if (!method.equals("HEAD", true)) {
                             if (n > off) out.write(first, off, n - off)
                             out.flush()
-                            streamBody(input, out, null)
+                            val lbl = "seg " + remoteUrl.substringAfter("://").take(40)
+                            val sent = streamBody(input, out, null, lbl)
+                            if (sent < 0) { try { socket.setSoLinger(true, 0) } catch (_: Throwable) {} }
                         }
                         out.flush()
                         return
@@ -347,30 +385,45 @@ object LocalHlsProxy {
     }
 
     /** Stream body → out, giới hạn maxBytes nếu khác null. Đóng đúng cách. */
-    private fun streamBody(input: InputStream, out: java.io.OutputStream, maxBytes: Long?) {
+    @Volatile private var streamLogged = 0
+
+    /** Stream body → out. Trả về số byte đã gửi, hoặc -1 nếu lỗi giữa chừng (ghi log thời gian để chẩn đoán). */
+    private fun streamBody(input: InputStream, out: java.io.OutputStream, maxBytes: Long?, label: String = ""): Long {
+        val t0 = System.currentTimeMillis()
+        var total = 0L
+        var err: String? = null
         try {
             val buf = ByteArray(64 * 1024)
             var remaining = maxBytes ?: -1L
-            var total = 0L
             while (true) {
                 val toRead = if (remaining > 0) minOf(buf.size.toLong(), remaining).toInt() else buf.size
                 if (toRead <= 0) break
-                val n = try { input.read(buf, 0, toRead) } catch (_: Throwable) { -1 }
+                val n = try { input.read(buf, 0, toRead) } catch (e: Throwable) { err = "upstream: ${e.message?.take(60)}"; -1 }
                 if (n <= 0) break
-                out.write(buf, 0, n)
+                try { out.write(buf, 0, n) } catch (e: Throwable) { err = "player đóng kết nối: ${e.message?.take(40)}"; break }
                 total += n
                 if (remaining > 0) remaining -= n
             }
-            Log.d(TAG, "streamed $total bytes")
         } catch (e: Throwable) {
-            if (e.message?.contains("Broken pipe", true) != true) {
-                Log.w(TAG, "stream fail: ${e.message}")
-            }
+            err = "lỗi: ${e.message?.take(60)}"
         }
+        val ms = System.currentTimeMillis() - t0
+        if (streamLogged++ < 40 || err != null && streamLogged < 120) {
+            ClipboardLogger.logAndCopy("STREAM", "${if (err == null) "ok" else "LỖI($err)"} bytes=$total ms=$ms ${label.take(70)}")
+        }
+        return if (err == null) total else -1L
     }
 
     private fun rewriteM3u8(content: String, baseUrl: String): String {
         val baseUri = try { URI(baseUrl) } catch (_: Exception) { null }
+        // Playlist chính: tải sẵn các playlist con (video/âm thanh/phụ đề) để trình phát không phải chờ
+        if (content.contains("#EXT-X-STREAM-INF")) {
+            content.lineSequence().forEach { ln ->
+                val t = ln.trim()
+                if (t.isNotEmpty() && !t.startsWith("#")) prefetchPlaylist(resolveUrl(baseUri, t))
+                else if (t.startsWith("#EXT-X-MEDIA")) Regex("""URI="([^"]+)"""").find(t)?.let { prefetchPlaylist(resolveUrl(baseUri, it.groupValues[1])) }
+            }
+        }
         val sb = StringBuilder()
         content.lineSequence().forEachIndexed { idx, line ->
             if (idx > 0) sb.append("\n")
