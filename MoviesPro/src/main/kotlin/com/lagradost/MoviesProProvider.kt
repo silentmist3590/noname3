@@ -485,7 +485,7 @@ private object MoviesProSubtitles {
     private const val TARGET_SD_VI = 2
     private const val TARGET_SD_EN = 1
     private const val BROWSER_UA =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private const val TMDB_TOKEN =
         "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJiYmYxODFkOTRiMzk2MTg1ZDBhYmQ5NzA5M2ZkNDhlMCIsIm5iZiI6MTY5MjUzNzk2MS45MTgwMDAyLCJzdWIiOiI2NGUyMTQ2OTM3MTA5NzAxMWM1NDk3YjgiLCJzY29wZXMiOlsiYXBpX3JlYWQiXSwidmVyc2lvbiI6MX0.t4GsujVl9LceOrnPmx-WDdncTSAx60QBLAoaiuTCvXI"
 
@@ -996,7 +996,8 @@ class MoviesProProvider : MainAPI() {
         "/category/drama/" to "Drama"
     )
 
-    private val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    private val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private val fallbackUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
     private val hdr get() = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/")
     private val PLAYER = "https://ghostplayer.store/wp-content/plugins/fmovie-core/player/player.php"
 
@@ -1038,14 +1039,22 @@ class MoviesProProvider : MainAPI() {
 
     private fun httpSync(url: String, headers: Map<String, String> = hdr): Triple<Int, String, String>? {
         for (client in httpClients) {
-            val res = runCatching {
-                val rb = Request.Builder().url(url)
-                headers.forEach { (k, v) -> rb.header(k, v) }
-                client.newCall(rb.build()).execute().use { resp ->
-                    Triple(resp.code, resp.request.url.toString(), resp.body?.string().orEmpty())
-                }
-            }.getOrNull()
-            if (res != null && res.first in 200..399) return res
+            for (altUa in listOf<String?>(null, fallbackUa)) {
+                val res = runCatching {
+                    val rb = Request.Builder().url(url)
+                    headers.forEach { (k, v) ->
+                        if (altUa != null && k.equals("User-Agent", true)) rb.header(k, altUa) else rb.header(k, v)
+                    }
+                    if (altUa != null && headers.keys.none { it.equals("User-Agent", true) }) {
+                        rb.header("User-Agent", altUa)
+                    }
+                    client.newCall(rb.build()).execute().use { resp ->
+                        Triple(resp.code, resp.request.url.toString(), resp.body?.string().orEmpty())
+                    }
+                }.getOrNull()
+                if (res != null && res.first in 200..399) return res
+                if (res == null || (res.first != 403 && res.first != 406)) break
+            }
         }
         return null
     }
@@ -1358,10 +1367,18 @@ class MoviesProProvider : MainAPI() {
 
         for (embedUrl in candidates.take(4)) {
             if (emittedTotal >= 2) break
-            val emb = httpSync(embedUrl, mapOf("User-Agent" to ua, "Referer" to "https://www.2embed.cc/")) ?: continue
+            val emb = httpSync(embedUrl, mapOf("User-Agent" to ua, "Referer" to "https://www.2embed.cc/"))
+            if (emb == null) {
+                MoviesProClipboardLogger.stage("DIRECT/SKIP", "$embedUrl -> lỗi kết nối/WAF")
+                continue
+            }
             val finalEmbed = emb.second
             val ehtml = emb.third
-            val q = jsVar(ehtml, "Q") ?: continue
+            val q = jsVar(ehtml, "Q")
+            if (q == null) {
+                MoviesProClipboardLogger.stage("DIRECT/SKIP", "$finalEmbed -> không có biến Q")
+                continue
+            }
             val baseHref = Regex("""<base\s+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(ehtml)?.groupValues?.get(1) ?: "/"
             val apiBase = absUrl(finalEmbed, baseHref).trimEnd('/')
             val embedHost = Regex("^https?://([^/]+)").find(finalEmbed)?.groupValues?.get(1)?.substringBefore(".") ?: "Direct"
@@ -1378,7 +1395,10 @@ class MoviesProProvider : MainAPI() {
                 servers = sr?.let { runCatching { JSONObject(it.third).optJSONArray("servers") }.getOrNull() }
                 if ((servers == null || servers.length() == 0) && tries < 3) pauseMs(900L)
             }
-            if (servers == null || servers.length() == 0) continue
+            if (servers == null || servers.length() == 0) {
+                MoviesProClipboardLogger.stage("DIRECT/SKIP", "$finalEmbed -> 0 server")
+                continue
+            }
 
             // Lấy phụ đề web của embed (videm/vidsrc)
             runCatching {
