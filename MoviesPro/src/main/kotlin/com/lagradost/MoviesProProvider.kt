@@ -950,11 +950,11 @@ private object MoviesProSubtitles {
             if (direct != null) return "https://subdl.com$direct"
             val apiHint = Regex("""/api/v1/subtitle/(sd\d+)""").find(html)?.groupValues?.get(1)
             if (apiHint != null) return "https://subdl.com/subtitle/$apiHint/x"
-            val slug = Regex("""/(?:s|subtitle)/(sd\d+/[^"'\\s<>]+)""").find(html)?.groupValues?.get(1)
+            val slug = Regex("""/(?:s|subtitle)/(sd\d+/[^"'\s<>]+)""").find(html)?.groupValues?.get(1)
             if (slug != null) return "https://subdl.com/subtitle/$slug"
             if (q == imdbId) {
                 val alt = httpGetText(clients, "https://subdl.com/$kindPath/$imdbId")
-                val sd = alt?.let { Regex("""https://subdl\\.com/subtitle/sd\\d+/[^"'\\s<>]+""").find(it)?.value }
+                val sd = alt?.let { Regex("""https://subdl\.com/subtitle/sd\d+/[^"'\s<>]+""").find(it)?.value }
                 if (sd != null) return sd
             }
         }
@@ -1327,7 +1327,7 @@ class MoviesProProvider : MainAPI() {
         val twoEmbedRes = httpSync(twoEmbedUrl, mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"))
         if (twoEmbedRes != null) {
             val html = twoEmbedRes.third.replace("\\/", "/")
-            Regex("""(?:go\(|data-src=|src=)["'](https?://(?:videm|vidsrc)\\.buzz/embed/[^"']+)["']""", RegexOption.IGNORE_CASE)
+            Regex("""(?:go\(|data-src=|src=)["'](https?://(?:videm|vidsrc)\.buzz/embed/[^"']+)["']""", RegexOption.IGNORE_CASE)
                 .findAll(html)
                 .forEach { ordered.add(it.groupValues[1].replace("&amp;", "&")) }
         }
@@ -1362,7 +1362,7 @@ class MoviesProProvider : MainAPI() {
             val finalEmbed = emb.second
             val ehtml = emb.third
             val q = jsVar(ehtml, "Q") ?: continue
-            val baseHref = Regex("""<base\\s+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(ehtml)?.groupValues?.get(1) ?: "/"
+            val baseHref = Regex("""<base\s+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(ehtml)?.groupValues?.get(1) ?: "/"
             val apiBase = absUrl(finalEmbed, baseHref).trimEnd('/')
             val embedHost = Regex("^https?://([^/]+)").find(finalEmbed)?.groupValues?.get(1)?.substringBefore(".") ?: "Direct"
             val t = q.optString("t")
@@ -1590,7 +1590,7 @@ class MoviesProProvider : MainAPI() {
                         for (u in urls) {
                             if (!done.add(u)) continue
                             try {
-                                if (Regex("""\\.(vtt|srt|ass)(\\?|$)""", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
+                                if (Regex("""\.(vtt|srt|ass)(\?|$)""", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
                                     synchronized(webSubs) { webSubs.add("Filemoon $nm" to u) }
                                     continue
                                 }
