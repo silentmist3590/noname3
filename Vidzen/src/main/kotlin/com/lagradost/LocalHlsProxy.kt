@@ -23,9 +23,17 @@ object LocalHlsProxy {
         .followSslRedirects(true)
         .build()
 
+    @Volatile private var retryLogged = 0
     @Volatile private var logCount = 0
     @Volatile private var segLogged = 0
     @Volatile private var playlistLogged = 0
+    private val fastClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
+
     @Volatile private var defaultHeaders: Map<String, String> = emptyMap()
 
     fun setDefaultHeaders(headers: Map<String, String>) {
@@ -117,10 +125,25 @@ object LocalHlsProxy {
                     reqBuilder.header("Range", rangeStr)
                 }
 
-                val response = try {
-                    httpClient.newCall(reqBuilder.build()).execute()
-                } catch (e: Exception) {
-                    Log.e(TAG, "upstream fail: ${e.message}")
+                // Link vidzen.fun/api/stream/... chuyển hướng tới một máy chủ (workers.dev) ngẫu nhiên; có máy chủ chậm/chết
+                // làm trình phát hết thời gian chờ (lỗi 2002). Thử nhanh nhiều lần: mỗi lần có thể trúng máy chủ khác.
+                val upReq = reqBuilder.build()
+                var respVar: okhttp3.Response? = null
+                var lastErr = ""
+                for (attempt in 0 until 4) {
+                    try {
+                        val r = fastClient.newCall(upReq).execute()
+                        if (r.isSuccessful) { respVar = r; break }
+                        lastErr = "HTTP ${r.code}"
+                        if (r.code in 400..499 && r.code != 403 && r.code != 408 && r.code != 429) { respVar = r; break }
+                        r.close()
+                    } catch (e: Exception) {
+                        lastErr = e.message?.take(80) ?: e.javaClass.simpleName
+                    }
+                    if (retryLogged++ < 12) ClipboardLogger.logAndCopy("PX-RETRY", "lần ${attempt + 1}/4 lỗi: $lastErr url=${remoteUrl.take(90)}")
+                }
+                val response: okhttp3.Response = respVar ?: run {
+                    Log.e(TAG, "upstream fail: $lastErr")
                     sendError(socket, 502, "Upstream fail")
                     return
                 }
