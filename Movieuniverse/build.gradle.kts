@@ -1,8 +1,8 @@
 // use an integer for version numbers
-version = 15
+version = 17
 
 cloudstream {
-    description = "Movieuniverse - movieuniverse.skin (phim lẻ & TV, nhiều server, phụ đề)"
+    description = "Movieuniverse - movieuniverse.skin (v17: TV Android 7 1GB RAM, DoH DNS, Semaphore(3), đa chất lượng HLS, 2 VI + 1 EN OpenSubs & SubDL)"
     authors = listOf("silentmist3590")
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
@@ -14,6 +14,5 @@ android {
     namespace = "com.movieuniverse"
 }
 dependencies {
-    // ... các dependency khác ...
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 }
