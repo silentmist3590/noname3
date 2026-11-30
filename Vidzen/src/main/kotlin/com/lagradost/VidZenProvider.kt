@@ -42,8 +42,11 @@ class VidZenProvider : MainAPI() {
         val res = try {
             app.get(url, headers = tmdbHeaders()).parsedSafe<TmdbResponse>()
         } catch (t: Throwable) { null }
-        val items = res?.results?.mapNotNull { it.toSearchResult() } ?: emptyList()
-        return newHomePageResponse(request.name, items, false)
+        val defaultTv = request.data.contains("/tv/")
+        val items = res?.results?.mapNotNull { it.toSearchResult(defaultTv) } ?: emptyList()
+        // Còn trang tiếp theo thì trả hasNext = true để ứng dụng tự tải thêm khi cuộn (TMDB tối đa 500 trang)
+        val more = items.isNotEmpty() && page < (res?.totalPages ?: 500).coerceAtMost(500)
+        return newHomePageResponse(request.name, items, more)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -52,14 +55,19 @@ class VidZenProvider : MainAPI() {
         val res = try {
             app.get(url, headers = tmdbHeaders()).parsedSafe<TmdbResponse>()
         } catch (t: Throwable) { null }
-        return res?.results?.mapNotNull { it.toSearchResult() } ?: emptyList()
+        return res?.results?.mapNotNull { it.toSearchResult(false) } ?: emptyList()
     }
 
-    private fun TmdbItem.toSearchResult(): SearchResponse? {
+    private fun TmdbItem.toSearchResult(defaultTv: Boolean): SearchResponse? {
         val tmdbId = id ?: return null
-        val title = title ?: name ?: return null
-        val type = mediaType ?: if (title.isNotBlank()) "movie" else "tv"
-        val isTv = type == "tv"
+        val rawMovieTitle = this.title
+        val title = rawMovieTitle ?: name ?: return null
+        // Mục /tv/popular không có media_type: dựa vào hàng đang tải, hoặc mục chỉ có "name" (không có "title") là phim bộ
+        val isTv = when (mediaType) {
+            "tv" -> true
+            "movie" -> false
+            else -> defaultTv || (rawMovieTitle == null && name != null)
+        }
 
         val poster = posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
         val year = (releaseDate ?: firstAirDate)?.take(4)?.toIntOrNull()
@@ -195,7 +203,10 @@ class VidZenProvider : MainAPI() {
         return false
     }
 
-    data class TmdbResponse(val results: List<TmdbItem>?)
+    data class TmdbResponse(
+        val results: List<TmdbItem>?,
+        @com.fasterxml.jackson.annotation.JsonProperty("total_pages") val totalPages: Int? = null
+    )
     data class TmdbItem(
         val id: Int?, val title: String?, val name: String?,
         @com.fasterxml.jackson.annotation.JsonProperty("media_type") val mediaType: String?,
