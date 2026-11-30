@@ -55,7 +55,7 @@ class KoddoProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     companion object {
-        private const val DEFAULT_SUBDL_API_KEY = ""
+        private const val DEFAULT_SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
     }
 
     private val ua =
