@@ -19,11 +19,13 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import com.lagradost.cloudstream3.CommonActivity
 import java.io.ByteArrayInputStream
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 
 /**
- * Nguồn "Filemoon" = player.php (streamingnow.mov) tối ưu cho TV Box Android 7 RAM 1GB:
+ * Nguồn "Filemoon" = player.php (streamingnow.mov) tối ưu cho TV Box Android 7 RAM 1GB (v6):
+ * - Phát hiện sớm Cloudflare Turnstile (challenges.cloudflare.com / Just a moment) để thoát nhanh sau 2–3 lần chạm thay vì kẹt 24 lần chạm.
  * - Thu gọn WebView chính (640x360) và giới hạn tối đa 2 popup siêu nhẹ (320x240), tiết kiệm ~9x bộ nhớ GPU/Compositor.
  * - Bật blockNetworkImage, loadsImagesAutomatically = false, LOAD_NO_CACHE, tắt JS Alert/Confirm.
  * - Giảm tổng timeout từ 300s xuống 75s và dọn sạch WebView (about:blank -> clearHistory -> removeAllViews -> destroy).
@@ -94,6 +96,7 @@ object FilemoonSource {
                     var finished = false
                     var stage = 1
                     var stage2Started = false
+                    val turnstileHits = AtomicInteger(0)
                     val collected = ArrayList<String>()
                     val capture = ArrayList<String>()
                     val popups = ArrayList<WebView>()
@@ -197,6 +200,9 @@ object FilemoonSource {
 
                         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                             val u = request?.url?.toString() ?: return null
+                            if (u.contains("challenges.cloudflare.com", true) || u.contains("/cdn-cgi/challenge-platform", true)) {
+                                turnstileHits.incrementAndGet()
+                            }
                             if (AD_DOMAINS.any { u.contains(it, true) }) {
                                 return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                             }
@@ -229,9 +235,10 @@ object FilemoonSource {
                     fun inspect(cb: (String) -> Unit) {
                         wv.evaluateJavascript(
                             "(function(){var f=document.getElementById('f');if(!f)return 'noframe';try{var d=f.contentDocument;var h=d.documentElement.innerHTML;" +
+                                "var ts=/cf-turnstile|Performing security verification|Just a moment|Verify you are human|challenges\.cloudflare\.com/i.test(h);" +
                                 "var cap=/captcha-holder|captcha_answer|Select all images|Verification/i.test(h);var r=[];" +
                                 "d.querySelectorAll('iframe,video,source').forEach(function(e){if(e.src)r.push(e.src)});" +
-                                "var rl=/Error 1015|rate limited/i.test(h);return (rl?'RATELIMIT':(cap?'CAPTCHA':'OK'))+'|'+r.join(' ')}catch(e){return 'ERR '+e}})()"
+                                "var rl=/Error 1015|rate limited/i.test(h);return (rl?'RATELIMIT':(ts?'TURNSTILE':(cap?'CAPTCHA':'OK')))+'|'+r.join(' ')}catch(e){return 'ERR '+e}})()"
                         ) { raw ->
                             cb(try { org.json.JSONArray("[" + (raw ?: "\"\"") + "]").optString(0) } catch (_: Throwable) { raw ?: "" })
                         }
@@ -277,6 +284,10 @@ object FilemoonSource {
                                         rl = 0
                                         MoviesProClipboardLogger.stage("Server $nm", "RATE LIMIT - bỏ qua")
                                     }
+                                    head == "TURNSTILE" -> {
+                                        captcha.add("$nm (Turnstile)")
+                                        MoviesProClipboardLogger.stage("Server $nm", "TURNSTILE - bỏ qua")
+                                    }
                                     head == "CAPTCHA" -> {
                                         captcha.add(nm)
                                         MoviesProClipboardLogger.stage("Server $nm", "CAPTCHA - bỏ qua")
@@ -308,6 +319,19 @@ object FilemoonSource {
                     val spots = listOf(0.5f to 0.5f, 0.5f to 0.56f, 0.5f to 0.44f)
                     fun tap() {
                         if (finished || stage != 1 || stage2Started) return
+                        if (turnstileHits.get() >= 2 && taps >= 2 && synchronized(collected) { collected.isEmpty() }) {
+                            MoviesProClipboardLogger.stage("Filemoon", "Cloudflare Turnstile chặn player.php — thoát nhanh sau $taps lần chạm")
+                            finish(Result(emptyList(), listOf("Cloudflare Turnstile")))
+                            return
+                        }
+                        if (taps == 3) {
+                            inspect { t ->
+                                if (t.startsWith("TURNSTILE") && !finished && stage == 1 && !stage2Started && synchronized(collected) { collected.isEmpty() }) {
+                                    MoviesProClipboardLogger.stage("Filemoon", "Phát hiện Cloudflare Turnstile trong iframe — thoát nhanh")
+                                    finish(Result(emptyList(), listOf("Cloudflare Turnstile")))
+                                }
+                            }
+                        }
                         if (taps >= 24) {
                             MoviesProClipboardLogger.stage("Tap", "hết 24 lần chạm mà chưa có playvideo.php")
                             finish(Result(emptyList(), emptyList()))
