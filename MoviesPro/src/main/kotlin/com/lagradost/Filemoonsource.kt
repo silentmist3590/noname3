@@ -56,8 +56,8 @@ object FilemoonSource {
         "streamingnow.mov", "multiembed.mov", "ghostplayer.store", "moviespro.top",
         "cloudflare", "gstatic", "googleapis", "google.com", "histats", "cloudfront", "facebook"
     )
-    private val JUNK = Regex("""\\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf|webp)(\\?|$)""", RegexOption.IGNORE_CASE)
-    private val STREAM = Regex("""\\.m3u8|\\.mpd|\\.mp4(\\?|$)|master\\.txt""", RegexOption.IGNORE_CASE)
+    private val JUNK = Regex("""\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf|webp)(\?|$)""", RegexOption.IGNORE_CASE)
+    private val STREAM = Regex("""\.m3u8|\.mpd|\.mp4(\?|$)|master\.txt""", RegexOption.IGNORE_CASE)
 
     private fun wrapper(src: String) =
         "<!doctype html><html><body style=\"margin:0;background:#000\">" +
@@ -235,7 +235,7 @@ object FilemoonSource {
                     fun inspect(cb: (String) -> Unit) {
                         wv.evaluateJavascript(
                             "(function(){var f=document.getElementById('f');if(!f)return 'noframe';try{var d=f.contentDocument;var h=d.documentElement.innerHTML;" +
-                                "var ts=/cf-turnstile|Performing security verification|Just a moment|Verify you are human|challenges\.cloudflare\.com/i.test(h);" +
+                                "var ts=/cf-turnstile|Performing security verification|Just a moment|Verify you are human|challenges\\.cloudflare\\.com/i.test(h);" +
                                 "var cap=/captcha-holder|captcha_answer|Select all images|Verification/i.test(h);var r=[];" +
                                 "d.querySelectorAll('iframe,video,source').forEach(function(e){if(e.src)r.push(e.src)});" +
                                 "var rl=/Error 1015|rate limited/i.test(h);return (rl?'RATELIMIT':(ts?'TURNSTILE':(cap?'CAPTCHA':'OK')))+'|'+r.join(' ')}catch(e){return 'ERR '+e}})()"
