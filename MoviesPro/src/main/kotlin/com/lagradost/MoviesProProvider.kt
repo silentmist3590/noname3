@@ -18,13 +18,17 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.io.InputStreamReader
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.nio.ByteBuffer
@@ -32,6 +36,7 @@ import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.Collections
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
@@ -50,7 +55,7 @@ import kotlin.coroutines.suspendCoroutine
 
 /**
  * Bộ giải DNS IPv4-ưu-tiên + DoH (1.1.1.1 & 8.8.8.8) cho Android 7 TV Box:
- * - Tránh kẹt IPv6 hoặc DNS nhà mạng VN chặn rest.opensubtitles.org / subdl.com / api.themoviedb.org.
+ * - Tránh kẹt IPv6 hoặc DNS nhà mạng VN chặn rest.opensubtitles.org / subdl.com / videm.buzz / vidsrc.buzz.
  */
 private object MoviesProDns {
     private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
@@ -134,6 +139,248 @@ private object MoviesProDns {
             if (addrs.isNotEmpty()) return addrs
         }
         return emptyList()
+    }
+}
+
+/**
+ * Proxy cục bộ 127.0.0.1 cho MoviesPro (v6 · TV Android 7 RAM 1GB):
+ * - Dùng FixedThreadPool(4), giới hạn cache 32 mục & socket timeout 30s (không chặn luồng, không tràn thread).
+ * - Tự gia hạn token /play.m3u8 từ videm.buzz & vidsrc.buzz (phân biệt đúng embedUrl và apiBase).
+ * - Tước header ảnh ngụy trang (.jpg/.png) trước byte đồng bộ 0x47 (MPEG-TS) & tự viết lại playlist con.
+ */
+private object MoviesProLocalProxy {
+    @Volatile private var server: ServerSocket? = null
+    @Volatile private var pool: ExecutorService? = null
+    @Volatile var clients: List<OkHttpClient> = emptyList()
+    @Volatile var ua: String = ""
+    @Volatile var defaultReferer: String = "https://videm.buzz/"
+
+    private const val MAX_CACHE_SIZE = 32
+    private val cache = ConcurrentHashMap<String, Pair<Long, String>>()
+
+    fun port(): Int = synchronized(this) {
+        server?.let { return it.localPort }
+        val s = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+        val exec = Executors.newFixedThreadPool(4) { r ->
+            Thread(r, "MoviesPro-LocalProxy").apply { isDaemon = true }
+        }
+        server = s
+        pool = exec
+        Thread {
+            while (!s.isClosed) {
+                try {
+                    val c = s.accept()
+                    exec.execute { handle(c) }
+                } catch (_: Throwable) {
+                }
+            }
+        }.apply {
+            name = "MoviesPro-ProxyAccept"
+            isDaemon = true
+            start()
+        }
+        s.localPort
+    }
+
+    private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+    private fun isPlaylistUrl(u: String) =
+        u.contains(".m3u8", true) || u.contains("_stream", true) || u.contains("master.txt", true)
+
+    fun wrap(url: String, playlist: Boolean = isPlaylistUrl(url), ref: String = defaultReferer): String =
+        "http://127.0.0.1:${port()}/" + (if (playlist) "p.m3u8" else "seg") + "?u=" + enc(url) + "&r=" + enc(ref)
+
+    fun lazy(name: String, index: Int, embed: String, apiBase: String, site: String): String =
+        "http://127.0.0.1:${port()}/play.m3u8?k=${enc(name)}&i=$index&e=${enc(embed)}&o=${enc(apiBase)}&m=${enc(site)}&r=${enc(embed)}"
+
+    private fun abs(base: String, u: String): String =
+        try { URI(base).resolve(u.replace("\\/", "/")).toString() } catch (_: Throwable) { u }
+
+    private fun rewrite(text: String, base: String, ref: String): String =
+        text.lines().joinToString("\n") { l ->
+            when {
+                l.isBlank() -> l
+                l.startsWith("#") -> Regex("URI=\"([^\"]+)\"").replace(l) { m ->
+                    val target = abs(base, m.groupValues[1])
+                    "URI=\"" + wrap(target, isPlaylistUrl(target), ref) + "\""
+                }
+                else -> {
+                    val target = abs(base, l.trim())
+                    wrap(target, isPlaylistUrl(target), ref)
+                }
+            }
+        }
+
+    private fun params(raw: String): Map<String, String> =
+        raw.substringAfter('?', "").split('&').filter { it.contains('=') }.associate {
+            it.substringBefore('=') to runCatching { URLDecoder.decode(it.substringAfter('='), "UTF-8") }.getOrDefault("")
+        }
+
+    /** Tìm vị trí bắt đầu gói MPEG-TS thật (0x47 lặp mỗi 188 byte) trong 8KB đầu để giải mã .jpg/.png giả dạng. */
+    private fun tsOffset(b: ByteArray): Int {
+        if (b.isNotEmpty() && b[0] == 0x47.toByte()) return 0
+        val lim = minOf(b.size - 376, 8192)
+        for (i in 0 until lim) {
+            if (b[i] == 0x47.toByte() && b[i + 188] == 0x47.toByte() && b[i + 376] == 0x47.toByte()) return i
+        }
+        return -1
+    }
+
+    private class R(val code: Int, val ct: String, val url: String, val bytes: ByteArray)
+
+    private fun fetch(url: String, headers: Map<String, String>): R {
+        val activeClients = clients.ifEmpty { listOf(app.baseClient) }
+        var last: R? = null
+        for (client in activeClients) {
+            val res = runCatching {
+                val rb = Request.Builder().url(url)
+                headers.forEach { (k, v) -> rb.header(k, v) }
+                client.newCall(rb.build()).execute().use { r ->
+                    R(r.code, r.header("Content-Type") ?: "application/octet-stream", r.request.url.toString(), r.body?.bytes() ?: ByteArray(0))
+                }
+            }.getOrNull()
+            if (res != null) {
+                last = res
+                if (res.code in 200..399) return res
+            }
+        }
+        return last ?: R(502, "text/plain", url, ByteArray(0))
+    }
+
+    private fun jsonAfter(html: String, marker: String): JSONObject? {
+        val i = html.indexOf(marker)
+        if (i < 0) return null
+        val st = html.indexOf('{', i)
+        if (st < 0) return null
+        var depth = 0
+        var inStr = false
+        var esc = false
+        for (k in st until html.length) {
+            val c = html[k]
+            if (inStr) {
+                if (esc) esc = false else if (c == '\\') esc = true else if (c == '"') inStr = false
+            } else when (c) {
+                '"' -> inStr = true
+                '{' -> depth++
+                '}' -> { depth--; if (depth == 0) return try { JSONObject(html.substring(st, k + 1)) } catch (_: Throwable) { null } }
+            }
+        }
+        return null
+    }
+
+    private fun putCache(key: String, value: String) {
+        if (cache.size >= MAX_CACHE_SIZE) {
+            val now = System.currentTimeMillis()
+            val it = cache.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (now - e.value.first > 15_000L || cache.size >= MAX_CACHE_SIZE) {
+                    it.remove()
+                }
+            }
+        }
+        cache[key] = System.currentTimeMillis() to value
+    }
+
+    private fun mint(p: Map<String, String>): String? {
+        val apiBase = (p["o"] ?: return null).trimEnd('/')
+        val embed = p["e"] ?: return null
+        val key = p["k"] ?: ""
+        val ck = "$embed|$key"
+        cache[ck]?.let { if (System.currentTimeMillis() - it.first < 15_000L) return it.second }
+        try {
+            val er = fetch(embed, mapOf("User-Agent" to ua, "Referer" to (p["m"] ?: "$apiBase/")))
+            val q = jsonAfter(String(er.bytes, Charsets.UTF_8), "var Q") ?: return null
+            val t = q.optString("t")
+            var servers = q.optJSONObject("ssr")?.optJSONArray("servers")
+            if (servers == null || servers.length() == 0) {
+                val qs = "type=${q.optString("type")}&id=${enc(q.optString("id"))}&s=${q.optInt("s")}&e=${q.optInt("e")}&t=${enc(t)}"
+                val sr = fetch("$apiBase/api.php?a=sources&$qs", mapOf("User-Agent" to ua, "Referer" to embed, "Accept" to "application/json, */*"))
+                servers = runCatching { JSONObject(String(sr.bytes, Charsets.UTF_8)).optJSONArray("servers") }.getOrNull()
+            }
+            var ref: String? = null
+            if (servers != null) {
+                for (i in 0 until servers.length()) {
+                    val o = servers.optJSONObject(i) ?: continue
+                    if (key.isNotBlank() && o.optString("name") == key) { ref = o.optString("ref"); break }
+                }
+                if (ref == null) {
+                    val idx = p["i"]?.toIntOrNull()
+                    if (idx != null && idx in 0 until servers.length()) ref = servers.optJSONObject(idx)?.optString("ref")
+                }
+            }
+            if (ref.isNullOrBlank()) return null
+            for (attempt in 0..1) {
+                val u = "$apiBase/api.php?a=play&ref=${enc(ref)}&t=${enc(t)}" + (if (attempt > 0) "&fresh=1" else "")
+                val r = fetch(u, mapOf("User-Agent" to ua, "Referer" to embed, "Accept" to "application/json, */*"))
+                val body = String(r.bytes, Charsets.UTF_8)
+                val rawUrl = runCatching { JSONObject(body).optString("url") }.getOrNull()
+                    ?: Regex("\"url\"\\s*:\\s*\"([^\"]+)\"").find(body)?.groupValues?.get(1)
+                if (!rawUrl.isNullOrBlank()) {
+                    val res = abs(embed, rawUrl)
+                    putCache(ck, res)
+                    return res
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return null
+    }
+
+    private fun handle(c: Socket) {
+        try {
+            c.soTimeout = 30_000
+            val inp = BufferedReader(InputStreamReader(c.getInputStream()))
+            val first = inp.readLine() ?: return
+            var hLines = 0
+            while (hLines < 64) {
+                val l = inp.readLine() ?: break
+                if (l.isEmpty()) break
+                hLines++
+            }
+            val raw = first.split(" ").getOrNull(1) ?: return
+            val out = c.getOutputStream()
+            if (raw.startsWith("/ping")) {
+                out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".toByteArray())
+                out.flush()
+                return
+            }
+            val p = params(raw)
+            val isPlay = raw.startsWith("/play")
+            val ref = p["r"]?.takeIf { it.startsWith("http") } ?: defaultReferer
+            val target = (if (isPlay) mint(p) else p["u"]) ?: run {
+                out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                out.flush()
+                return
+            }
+            val r = fetch(target, mapOf("User-Agent" to ua, "Referer" to ref))
+            if (r.code >= 400 || r.bytes.isEmpty()) {
+                val code = if (r.code >= 400) r.code else 502
+                out.write("HTTP/1.1 $code Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                out.flush()
+                return
+            }
+            val bytes = r.bytes
+            val textHead = String(bytes, 0, minOf(bytes.size, 64), Charsets.UTF_8).trimStart()
+            val isM3u8Payload = textHead.startsWith("#EXTM3U")
+            if (raw.startsWith("/p.m3u8") || isPlay || isM3u8Payload) {
+                val txt = String(bytes, Charsets.UTF_8)
+                val body = if (txt.trimStart().startsWith("#EXTM3U")) rewrite(txt, r.url, ref).toByteArray() else bytes
+                out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                out.write(body)
+                out.flush()
+                return
+            }
+            val off = tsOffset(bytes)
+            val isMp4 = bytes.size > 8 && String(bytes, 4, 4, Charsets.ISO_8859_1) == "ftyp"
+            val data = if (off > 0) bytes.copyOfRange(off, bytes.size) else bytes
+            val type = if (off >= 0 && !isMp4) "video/mp2t" else r.ct
+            out.write("HTTP/1.1 200 OK\r\nContent-Type: $type\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${data.size}\r\nConnection: close\r\n\r\n".toByteArray())
+            out.write(data)
+            out.flush()
+        } catch (_: Throwable) {
+        } finally {
+            try { c.close() } catch (_: Throwable) {}
+        }
     }
 }
 
@@ -749,7 +996,7 @@ class MoviesProProvider : MainAPI() {
         "/category/drama/" to "Drama"
     )
 
-    private val ua = "Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+    private val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     private val hdr get() = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/")
     private val PLAYER = "https://ghostplayer.store/wp-content/plugins/fmovie-core/player/player.php"
 
@@ -789,6 +1036,20 @@ class MoviesProProvider : MainAPI() {
         Handler(Looper.getMainLooper()).postDelayed({ cont.resume(Unit) }, ms)
     }
 
+    private fun httpSync(url: String, headers: Map<String, String> = hdr): Triple<Int, String, String>? {
+        for (client in httpClients) {
+            val res = runCatching {
+                val rb = Request.Builder().url(url)
+                headers.forEach { (k, v) -> rb.header(k, v) }
+                client.newCall(rb.build()).execute().use { resp ->
+                    Triple(resp.code, resp.request.url.toString(), resp.body?.string().orEmpty())
+                }
+            }.getOrNull()
+            if (res != null && res.first in 200..399) return res
+        }
+        return null
+    }
+
     private suspend fun getRetry(url: String, headers: Map<String, String> = hdr, tries: Int = 3): Pair<Int, String> {
         var lastCode = 0
         var lastBody = ""
@@ -800,7 +1061,6 @@ class MoviesProProvider : MainAPI() {
                 if (r.code in 200..299) return r.code to r.text
                 if (r.code in 400..499 && r.code != 429) return r.code to r.text
             }
-            // Fallback sang OkHttpClient DoH + HTTP/1.1 nếu NiceHttp lỗi trên Android 7
             val fb = runCatching {
                 val rb = Request.Builder().url(url)
                 headers.forEach { (k, v) -> rb.header(k, v) }
@@ -901,7 +1161,37 @@ class MoviesProProvider : MainAPI() {
         return null
     }
 
+    private fun absUrl(base: String, u: String): String =
+        try { URI(base).resolve(u.replace("\\/", "/")).toString() } catch (_: Throwable) { u }
+
     private fun safeToken(s: String): String = s.replace("|", " ").trim()
+
+    private fun qualityFromHeight(height: Int?): Int = when {
+        height == null -> Qualities.Unknown.value
+        height >= 2000 -> Qualities.P2160.value
+        height >= 1400 -> Qualities.P1440.value
+        height >= 1000 -> Qualities.P1080.value
+        height >= 680 -> Qualities.P720.value
+        height >= 440 -> Qualities.P480.value
+        height >= 320 -> Qualities.P360.value
+        else -> Qualities.Unknown.value
+    }
+
+    private fun isDubServer(name: String): Boolean =
+        Regex("\\b(hindi|tamil|telugu|malayalam|kannada|bengali|punjabi|dub|dubbed)\\b", RegexOption.IGNORE_CASE).containsMatchIn(name)
+
+    private data class ProbedStream(
+        val embedTag: String,
+        val serverName: String,
+        val serverIndex: Int,
+        val embedUrl: String,
+        val apiBase: String,
+        val streamUrl: String,
+        val finalUrl: String,
+        val playlistText: String?,
+        val isM3u8: Boolean,
+        val isDub: Boolean
+    )
 
     override suspend fun load(url: String): LoadResponse? {
         MoviesProClipboardLogger.reset("load: $url")
@@ -994,8 +1284,9 @@ class MoviesProProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit
     ) {
         val seen = HashSet<String>()
-        val webVi = webSubs.filter { MoviesProSubtitles.isVietnameseLabel(it.first) }
-        val webOther = webSubs.filter { !MoviesProSubtitles.isVietnameseLabel(it.first) }
+        val safeWeb = synchronized(webSubs) { webSubs.toList() }
+        val webVi = safeWeb.filter { MoviesProSubtitles.isVietnameseLabel(it.first) }
+        val webOther = safeWeb.filter { !MoviesProSubtitles.isVietnameseLabel(it.first) }
         val extVi = extSubs.filter { it.langCode == "vi" }
         val extEn = extSubs.filter { it.langCode != "vi" }
 
@@ -1013,6 +1304,223 @@ class MoviesProProvider : MainAPI() {
         }
     }
 
+    private fun discoverEmbedCandidates(
+        isMovie: Boolean,
+        tmdbId: String?,
+        imdbId: String?,
+        season: Int?,
+        episode: Int?
+    ): List<String> {
+        val ordered = LinkedHashSet<String>()
+        val idList = listOfNotNull(
+            tmdbId?.takeIf { it.isNotBlank() },
+            imdbId?.takeIf { it.isNotBlank() && it != tmdbId }
+        )
+        val primaryId = idList.firstOrNull() ?: return emptyList()
+        val twoEmbedUrl = if (isMovie) {
+            "https://www.2embed.cc/embed/$primaryId"
+        } else {
+            "https://www.2embed.cc/embedtv/$primaryId&s=${season ?: 1}&e=${episode ?: 1}"
+        }
+
+        // Đọc danh sách embed trực tiếp từ 2embed.cc (thay cho ghostplayer/streamingnow đang bị Cloudflare Turnstile chặn)
+        val twoEmbedRes = httpSync(twoEmbedUrl, mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"))
+        if (twoEmbedRes != null) {
+            val html = twoEmbedRes.third.replace("\\/", "/")
+            Regex("""(?:go\(|data-src=|src=)["'](https?://(?:videm|vidsrc)\\.buzz/embed/[^"']+)["']""", RegexOption.IGNORE_CASE)
+                .findAll(html)
+                .forEach { ordered.add(it.groupValues[1].replace("&amp;", "&")) }
+        }
+
+        for (id in idList) {
+            if (isMovie) {
+                ordered.add("https://videm.buzz/embed/movie/$id")
+                ordered.add("https://vidsrc.buzz/embed/movie/$id")
+            } else {
+                val s = season ?: 1
+                val e = episode ?: 1
+                ordered.add("https://videm.buzz/embed/tv/$id/$s/$e")
+                ordered.add("https://vidsrc.buzz/embed/tv/$id/$s/$e")
+            }
+        }
+        return ordered.toList()
+    }
+
+    private suspend fun resolveDirectEmbeds(
+        probePool: ExecutorService,
+        candidates: List<String>,
+        proxyOk: Boolean,
+        webSubs: MutableList<Pair<String, String>>,
+        callback: (ExtractorLink) -> Unit
+    ): Int {
+        var emittedTotal = 0
+        val seenStreamUrls = HashSet<String>()
+
+        for (embedUrl in candidates.take(4)) {
+            if (emittedTotal >= 2) break
+            val emb = httpSync(embedUrl, mapOf("User-Agent" to ua, "Referer" to "https://www.2embed.cc/")) ?: continue
+            val finalEmbed = emb.second
+            val ehtml = emb.third
+            val q = jsVar(ehtml, "Q") ?: continue
+            val baseHref = Regex("""<base\\s+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(ehtml)?.groupValues?.get(1) ?: "/"
+            val apiBase = absUrl(finalEmbed, baseHref).trimEnd('/')
+            val embedHost = Regex("^https?://([^/]+)").find(finalEmbed)?.groupValues?.get(1)?.substringBefore(".") ?: "Direct"
+            val t = q.optString("t")
+            val qId = q.optString("id")
+            val qs = "type=${q.optString("type")}&id=${URLEncoder.encode(qId, "UTF-8")}&s=${q.optInt("s")}&e=${q.optInt("e")}&t=${URLEncoder.encode(t, "UTF-8")}"
+            val apiHdr = mapOf("User-Agent" to ua, "Referer" to finalEmbed, "Accept" to "application/json, */*")
+
+            var servers = q.optJSONObject("ssr")?.optJSONArray("servers")
+            var tries = 0
+            while ((servers == null || servers.length() == 0) && tries < 3) {
+                tries++
+                val sr = httpSync("$apiBase/api.php?a=sources&$qs", apiHdr)
+                servers = sr?.let { runCatching { JSONObject(it.third).optJSONArray("servers") }.getOrNull() }
+                if ((servers == null || servers.length() == 0) && tries < 3) pauseMs(900L)
+            }
+            if (servers == null || servers.length() == 0) continue
+
+            // Lấy phụ đề web của embed (videm/vidsrc)
+            runCatching {
+                val subRes = httpSync("$apiBase/api.php?a=subs&$qs", apiHdr)
+                val arr = subRes?.let { JSONObject(it.third).optJSONArray("subs") }
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val u = o.optString("url").ifBlank { null }?.let { absUrl(finalEmbed, it) }
+                            ?: o.optString("ref").ifBlank { null }?.let { "$apiBase/api.php?a=sub&ref=" + URLEncoder.encode(it, "UTF-8") }
+                            ?: continue
+                        val label = o.optString("label").ifBlank { o.optString("lang").ifBlank { "$embedHost Sub ${i + 1}" } }
+                        synchronized(webSubs) { webSubs.add(label to u) }
+                    }
+                }
+            }
+
+            MoviesProClipboardLogger.stage("DIRECT/$embedHost", "dò ${servers.length()} server từ $finalEmbed")
+
+            val tasks = (0 until minOf(servers.length(), 8)).mapNotNull { idx ->
+                val obj = servers.optJSONObject(idx) ?: return@mapNotNull null
+                val ref = obj.optString("ref").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val sname = obj.optString("name").ifBlank { "Server ${idx + 1}" }
+                val lg = obj.optString("lang").takeIf { it.isNotBlank() && it != "null" }
+                val displayName = if (lg != null) "$sname [$lg]" else sname
+                val isDub = isDubServer(displayName)
+                probePool.submit(Callable<ProbedStream?> {
+                    val playUrl = "$apiBase/api.php?a=play&ref=${URLEncoder.encode(ref, "UTF-8")}&t=${URLEncoder.encode(t, "UTF-8")}"
+                    val playRes = httpSync(playUrl, apiHdr) ?: return@Callable null
+                    val pj = runCatching { JSONObject(playRes.third) }.getOrNull() ?: return@Callable null
+                    val rawStream = pj.optString("url").ifBlank { pj.optString("file") }.ifBlank { return@Callable null }
+                    val streamUrl = absUrl(finalEmbed, rawStream)
+                    val isM3u8 = pj.optString("type").equals("hls", true) ||
+                        streamUrl.contains(".m3u8", true) ||
+                        streamUrl.contains("_stream", true) ||
+                        streamUrl.contains("master.txt", true)
+
+                    if (isM3u8) {
+                        val mr = httpSync(streamUrl, mapOf("User-Agent" to ua, "Referer" to finalEmbed)) ?: return@Callable null
+                        if (!mr.third.trimStart().startsWith("#EXTM3U")) return@Callable null
+                        ProbedStream(embedHost, displayName, idx, finalEmbed, apiBase, streamUrl, mr.second, mr.third, true, isDub)
+                    } else {
+                        val hr = runCatching {
+                            val req = Request.Builder().url(streamUrl).header("User-Agent", ua).header("Referer", finalEmbed).header("Range", "bytes=0-1").build()
+                            httpClients.first().newCall(req).execute().use { it.code in 200..399 }
+                        }.getOrDefault(false)
+                        if (!hr) return@Callable null
+                        ProbedStream(embedHost, displayName, idx, finalEmbed, apiBase, streamUrl, streamUrl, null, false, isDub)
+                    }
+                })
+            }
+
+            val working = ArrayList<ProbedStream>()
+            val deadline = System.currentTimeMillis() + 10_000L
+            for (f in tasks) {
+                val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(250L)
+                val item = runCatching { f.get(rem, TimeUnit.MILLISECONDS) }.getOrNull()
+                if (item != null && seenStreamUrls.add(item.streamUrl)) {
+                    working.add(item)
+                }
+            }
+
+            // Ưu tiên bản gốc tiếng Anh (non-dub) trước các server lồng tiếng Hindi/Tamil để CloudStream tự chọn đúng ngôn ngữ gốc
+            val ordered = working.sortedWith(compareBy<ProbedStream>({ it.isDub }, { it.serverIndex }))
+            for (st in ordered) {
+                val origin = Regex("^https?://[^/]+").find(st.embedUrl)?.value ?: st.apiBase
+                val streamHeaders = mapOf("User-Agent" to ua, "Referer" to "$origin/")
+                if (st.isM3u8) {
+                    val txt = st.playlistText.orEmpty()
+                    val hasAudio = txt.contains("#EXT-X-MEDIA:TYPE=AUDIO")
+                    val maxHeight = Regex("RESOLUTION=\\d+x(\\d+)")
+                        .findAll(txt)
+                        .mapNotNull { it.groupValues[1].toIntOrNull() }
+                        .maxOrNull()
+
+                    if (proxyOk) {
+                        val lazyUrl = MoviesProLocalProxy.lazy(st.serverName.substringBefore(" ["), st.serverIndex, st.embedUrl, st.apiBase, "$mainUrl/")
+                        emittedTotal++
+                        callback(
+                            newExtractorLink(name, "${st.embedTag} · ${st.serverName} Auto ${maxHeight?.let { "${it}p" } ?: ""}".trim(), lazyUrl, ExtractorLinkType.M3U8) {
+                                this.referer = ""
+                                this.quality = qualityFromHeight(maxHeight)
+                                this.headers = emptyMap()
+                            }
+                        )
+                        if (!hasAudio && txt.contains("#EXT-X-STREAM-INF")) {
+                            val lines = txt.lines()
+                            var variants = 0
+                            for (i in lines.indices) {
+                                if (variants >= 4) break
+                                if (!lines[i].startsWith("#EXT-X-STREAM-INF")) continue
+                                val uri = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.trim() ?: continue
+                                val height = Regex("RESOLUTION=\\d+x(\\d+)").find(lines[i])?.groupValues?.get(1)?.toIntOrNull()
+                                val proxied = MoviesProLocalProxy.wrap(absUrl(st.finalUrl, uri), true, st.embedUrl)
+                                emittedTotal++
+                                variants++
+                                callback(
+                                    newExtractorLink(name, "${st.embedTag} · ${st.serverName} ${height?.let { "${it}p" } ?: "HD"}".trim(), proxied, ExtractorLinkType.M3U8) {
+                                        this.referer = ""
+                                        this.quality = qualityFromHeight(height)
+                                        this.headers = emptyMap()
+                                    }
+                                )
+                            }
+                        }
+                    } else {
+                        val m3u8Links = runCatching {
+                            M3u8Helper.generateM3u8(
+                                source = "$name [${st.embedTag} · ${st.serverName}]",
+                                streamUrl = st.streamUrl,
+                                referer = "$origin/",
+                                headers = streamHeaders
+                            )
+                        }.getOrDefault(emptyList())
+                        if (m3u8Links.isNotEmpty()) {
+                            for (v in m3u8Links.take(5)) {
+                                emittedTotal++
+                                callback(v)
+                            }
+                        } else {
+                            emittedTotal++
+                            callback(newExtractorLink(name, "${st.embedTag} · ${st.serverName}", st.streamUrl, ExtractorLinkType.M3U8) {
+                                this.referer = "$origin/"
+                                this.quality = qualityFromHeight(maxHeight)
+                                this.headers = streamHeaders
+                            })
+                        }
+                    }
+                } else {
+                    emittedTotal++
+                    callback(newExtractorLink(name, "${st.embedTag} · ${st.serverName}", st.streamUrl, ExtractorLinkType.VIDEO) {
+                        this.referer = "$origin/"
+                        this.quality = Qualities.Unknown.value
+                        this.headers = streamHeaders
+                    })
+                }
+            }
+        }
+        MoviesProClipboardLogger.stage("DIRECT/KẾT QUẢ", "tổng $emittedTotal link từ 2embed/videm/vidsrc")
+        return emittedTotal
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -1021,6 +1529,7 @@ class MoviesProProvider : MainAPI() {
     ): Boolean {
         MoviesProClipboardLogger.reset("loadLinks: $data")
         val subPool = Executors.newFixedThreadPool(3)
+        val probePool = Executors.newFixedThreadPool(3)
         return try {
             var d = data
             var fallbackTitle: String? = null
@@ -1048,16 +1557,30 @@ class MoviesProProvider : MainAPI() {
             val metaTitle = (if (isMovie) p.getOrNull(3) else p.getOrNull(4))?.takeIf { it.isNotBlank() } ?: fallbackTitle
             val metaYear = (if (isMovie) p.getOrNull(4) else p.getOrNull(5))?.toIntOrNull()?.takeIf { it > 1900 } ?: fallbackYear
 
-            // Chạy tìm phụ đề OpenSubtitles & SubDL song song ngay từ đầu trong lúc chạy FilemoonSource
+            // 1. Chạy tìm phụ đề OpenSubtitles & SubDL song song ngay từ đầu
             val subFutures = MoviesProSubtitles.submitAll(
                 subPool, httpClients, imdb, tmdbId, metaTitle, metaYear, season, episode, !isMovie
             )
 
-            val webSubs = ArrayList<Pair<String, String>>()
-            var n = 0
+            // 2. Khởi tạo MoviesProLocalProxy cục bộ
+            MoviesProLocalProxy.clients = httpClients
+            MoviesProLocalProxy.ua = ua
+            MoviesProLocalProxy.defaultReferer = "https://videm.buzz/"
+            val proxyOk = runCatching {
+                httpSync("http://127.0.0.1:${MoviesProLocalProxy.port()}/ping")?.third?.trim() == "ok"
+            }.getOrDefault(false)
 
+            val webSubs = Collections.synchronizedList(ArrayList<Pair<String, String>>())
+
+            // 3. Nguồn chính thuần HTTP (2embed.cc -> videm.buzz & vidsrc.buzz): miễn nhiễm Cloudflare Turnstile của ghostplayer/streamingnow
+            val directCandidates = discoverEmbedCandidates(isMovie, tmdbId, imdb, season, episode)
+            var n = if (directCandidates.isNotEmpty()) {
+                resolveDirectEmbeds(probePool, directCandidates, proxyOk, webSubs, callback)
+            } else 0
+
+            // 4. Chỉ dự phòng sang FilemoonSource khi nguồn thuần HTTP trả về 0 link
             val effImdb = imdb ?: tmdbId
-            if (!effImdb.isNullOrBlank()) {
+            if (n == 0 && !effImdb.isNullOrBlank()) {
                 val playerUrl = if (isMovie) "$PLAYER?video_id=$effImdb" else "$PLAYER?video_id=$effImdb&s=${season ?: 1}&e=${episode ?: 1}"
                 val res = FilemoonSource.run(playerUrl, ua)
                 if (res != null) {
@@ -1068,7 +1591,7 @@ class MoviesProProvider : MainAPI() {
                             if (!done.add(u)) continue
                             try {
                                 if (Regex("""\\.(vtt|srt|ass)(\\?|$)""", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
-                                    webSubs.add("Filemoon $nm" to u)
+                                    synchronized(webSubs) { webSubs.add("Filemoon $nm" to u) }
                                     continue
                                 }
                                 if (u.contains(".m3u8", true) || u.contains(".mp4", true)) {
@@ -1098,7 +1621,7 @@ class MoviesProProvider : MainAPI() {
                                     }
                                 } else if (u.startsWith("http")) {
                                     val before = n
-                                    loadExtractor(u, "https://streamingnow.mov/", { sub -> webSubs.add(sub.lang to sub.url) }) { l ->
+                                    loadExtractor(u, "https://streamingnow.mov/", { sub -> synchronized(webSubs) { webSubs.add(sub.lang to sub.url) } }) { l ->
                                         n++
                                         callback(l)
                                     }
@@ -1121,6 +1644,7 @@ class MoviesProProvider : MainAPI() {
             MoviesProClipboardLogger.error("loadLinks", data, e)
             false
         } finally {
+            probePool.shutdownNow()
             subPool.shutdownNow()
             MoviesProClipboardLogger.flushNow()
         }
