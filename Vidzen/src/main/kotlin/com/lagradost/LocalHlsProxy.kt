@@ -197,7 +197,10 @@ object LocalHlsProxy {
                         var outCt = ct
                         if (isMp4) {
                             outCt = if (ct.startsWith("audio/")) "audio/mp4" else "video/mp4"
-                        } else if (ct == "video/mp2t" && n > 0 && first[0] != 0x47.toByte()) {
+                        } else if (n > 376 && first[0] == 0x47.toByte() && first[188] == 0x47.toByte() && first[376] == 0x47.toByte()) {
+                            // Dữ liệu là MPEG-TS thật: luôn gửi video/mp2t (máy chủ hay gắn nhầm audio/aac cho đoạn tiếng)
+                            outCt = "video/mp2t"
+                        } else if (ct.equals("video/mp2t", true) && n > 0 && first[0] != 0x47.toByte()) {
                             val lim = minOf(n - 376, 8192)
                             for (i in 0 until lim) {
                                 if (first[i] == 0x47.toByte() && first[i + 188] == 0x47.toByte() && first[i + 376] == 0x47.toByte()) { off = i; break }
