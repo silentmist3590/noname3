@@ -1887,7 +1887,7 @@ class SuperembedProvider : MainAPI() {
                                 "  if(picked){window.__triedServers['i_'+picked.idx]=now;window.__lastPickTs=now;fire(picked.el);}" +
                                 "}" +
                                 "fire(document.getElementById('bigPlay'));" +
-                                "fire(document.querySelector('.jw-icon-display,.jw-display-icon-container,.jw-bigplay,.plyr__control--overlaid,.vjs-big-play-button,button[class*="play"]'));" +
+                                "fire(document.querySelector('.jw-icon-display,.jw-display-icon-container,.jw-bigplay,.plyr__control--overlaid,.vjs-big-play-button,button[class*=\"play\"]'));" +
                                 "var ifs=document.querySelectorAll('iframe');for(var j=0;j<ifs.length;j++){var sr=ifs[j].src||'';if(sr.indexOf('http')===0)console.log('HOOK_HOSTER_URL:'+sr);}" +
                                 "var trs=document.querySelectorAll('track');for(var k=0;k<trs.length;k++){var ts=trs[k].src||'';if(ts.indexOf('http')===0)console.log('HOOK_SUB_URL:'+ts);}" +
                                 "var v=document.querySelector('video');if(v){v.muted=true;var u=v.currentSrc||v.src;if(u&&u.indexOf('http')===0)console.log('HOOK_VIDEO_URL:'+u);var p=v.play();if(p&&p.catch)p.catch(function(){});}" +
