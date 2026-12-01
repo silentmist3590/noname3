@@ -7,7 +7,7 @@ cloudstream {
     description = "Cinezo (cinezo.live) - Movies & TV Series with Jennifer 4K (HLS/Remux), Zendaya/Berlin/Sadie (DASH), Scarlet & OpenSubtitles"
     authors = listOf("TJ-Plugins")
     status = 1
-    version = 1
+    version = 2
     tvTypes = listOf("Movie", "TvSeries")
     iconUrl = "https://cinezo.live/favicon.ico"
 }
