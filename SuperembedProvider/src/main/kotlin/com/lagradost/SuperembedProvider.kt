@@ -28,6 +28,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -1506,10 +1507,11 @@ class SuperembedProvider : MainAPI() {
     }
 
     /**
-     * WebView Sniffer 640x360 chuyên dụng cho server của Superembed (getsuperembed.link -> streamingnow.mov):
-     * - GIỮ NGUYÊN User-Agent gốc của Android WebView (không giả mạo Windows NT để tránh lệch Sec-CH-UA / navigator.platform khiến Turnstile báo Failure).
-     * - KHÔNG hook window.fetch / XHR hay chặn CSS/PNG/SVG trước khi vượt Turnstile (tránh lỗi COEP require-corp & anti-tamper của Cloudflare).
-     * - Hiện con trỏ đỏ D-pad ➕ & thông báo rõ khi Turnstile xuất hiện; hỗ trợ phím Back để hủy, tự lưu cf_clearance & WebUA dùng lại.
+     * WebView Sniffer tối ưu cho CloudStream trên TV & Điện thoại (server Superembed: getsuperembed.link -> streamingnow.mov):
+     * - Khung WebView tính theo dp (tối thiểu 640x360px, tới 420x280dp) + useWideViewPort/loadWithOverviewMode để Turnstile (300dp) không bao giờ bị cắt viền gây "Thất bại".
+     * - GIỮ NGUYÊN User-Agent gốc của Android WebView (khớp Sec-CH-UA / navigator.platform).
+     * - TUYỆT ĐỐI KHÔNG bật blockNetworkImage hay hook fetch/XHR cho tới khi phát hiện DOM player thật (hasPlayerDom) và hết Turnstile ("that you are not a robot").
+     * - Bọc WebView + con trỏ ➕ trong wvBox căn giữa, hỗ trợ chạm trực tiếp, phím Back, nút Tải lại & Đóng, tự lưu cf_clearance dùng lại.
      */
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun sniffSuperembedWebView(
@@ -1526,14 +1528,20 @@ class SuperembedProvider : MainAPI() {
             }
 
             try {
-                ClipboardLogger.stage("WEBVIEW/START", "Mở WebView 640x360 xác thực Superembed: ${pageUrl.take(120)}")
+                val dm = ctx.resources.displayMetrics
+                val w = maxOf(640, (420 * dm.density).toInt()).coerceAtMost((dm.widthPixels * 0.92f).toInt())
+                val h = maxOf(360, (280 * dm.density).toInt()).coerceAtMost((dm.heightPixels * 0.78f).toInt())
+                ClipboardLogger.stage("WEBVIEW/START", "Mở WebView ${w}x${h} xác thực Superembed: ${pageUrl.take(120)}")
                 val finished = AtomicBoolean(false)
                 val turnstilePassed = AtomicBoolean(false)
-                val w = 640
-                val h = 360
                 val container = FrameLayout(ctx).apply {
-                    setBackgroundColor(Color.argb(150, 0, 0, 0))
+                    setBackgroundColor(Color.argb(175, 0, 0, 0))
                     isClickable = true
+                    isFocusable = false
+                }
+                val wvBox = FrameLayout(ctx).apply {
+                    setBackgroundColor(Color.BLACK)
+                    isClickable = false
                     isFocusable = false
                 }
                 val wv = WebView(ctx).apply {
@@ -1541,20 +1549,43 @@ class SuperembedProvider : MainAPI() {
                     isFocusableInTouchMode = true
                 }
                 val statusBanner = TextView(ctx).apply {
-                    text = "Superembed · Đang tải & xác thực Cloudflare (nhấn Back để hủy)"
+                    text = "Superembed · Đang tải Cloudflare Turnstile..."
                     setTextColor(Color.WHITE)
-                    setBackgroundColor(Color.argb(210, 15, 23, 42))
-                    setPadding(24, 12, 24, 12)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                }
+                val retryBtn = TextView(ctx).apply {
+                    text = " ↻ Tải lại "
+                    setTextColor(Color.parseColor("#93C5FD"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(16, 4, 16, 4)
+                    isClickable = true
+                }
+                val closeBtn = TextView(ctx).apply {
+                    text = " ✕ Đóng "
+                    setTextColor(Color.parseColor("#FCA5A5"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(12, 4, 8, 4)
+                    isClickable = true
+                }
+                val topBar = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundColor(Color.argb(225, 15, 23, 42))
+                    setPadding(24, 10, 18, 10)
+                    addView(statusBanner)
+                    addView(retryBtn)
+                    addView(closeBtn)
                 }
                 val tvCursor = TextView(ctx).apply {
                     text = "➕"
                     setTextColor(Color.RED)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
                     visibility = View.GONE
+                    isClickable = false
+                    isFocusable = false
                 }
-                var cursorX = w * 0.30f
-                var cursorY = h * 0.45f
+                var cursorX = w * 0.24f
+                var cursorY = h * 0.50f
                 val popups = Collections.synchronizedList(ArrayList<WebView>())
                 val originalOrientation = ctx.resources.configuration.orientation
                 var currentPageUrl = pageUrl
@@ -1573,11 +1604,12 @@ class SuperembedProvider : MainAPI() {
                 val nativeWebUa = wv.settings.userAgentString?.takeIf { it.isNotBlank() } ?: ua
 
                 fun updateCursorPos() {
-                    tvCursor.x = cursorX.coerceIn(16f, (w - 40).toFloat())
-                    tvCursor.y = cursorY.coerceIn(16f, (h - 40).toFloat())
+                    tvCursor.x = cursorX.coerceIn(12f, (w - 40).toFloat())
+                    tvCursor.y = cursorY.coerceIn(12f, (h - 40).toFloat())
                 }
 
                 fun injectPlayerHooks(targetView: WebView?) {
+                    if (!turnstilePassed.get()) return
                     val jsHook = """
                         (function() {
                             try {
@@ -1651,6 +1683,18 @@ class SuperembedProvider : MainAPI() {
                     cont.resume(SniffResult(outStreams, outHosters))
                 }
 
+                closeBtn.setOnClickListener { cleanup() }
+                retryBtn.setOnClickListener {
+                    if (!finished.get()) {
+                        turnstilePassed.set(false)
+                        wv.settings.blockNetworkImage = false
+                        wv.settings.loadsImagesAutomatically = true
+                        statusBanner.text = "Superembed · Đang tải lại trang xác thực..."
+                        runCatching { wv.clearCache(false) }
+                        wv.loadUrl(pageUrl)
+                    }
+                }
+
                 fun captureStream(url: String, requestHeaders: Map<String, String>) {
                     if (finished.get()) return
                     val clean = url.trim()
@@ -1718,15 +1762,18 @@ class SuperembedProvider : MainAPI() {
                     javaScriptEnabled = true
                     domStorageEnabled = true
                     databaseEnabled = true
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
                     mediaPlaybackRequiresUserGesture = false
                     javaScriptCanOpenWindowsAutomatically = true
                     setSupportMultipleWindows(true)
                     mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     cacheMode = WebSettings.LOAD_DEFAULT
-                    // Cho phép ảnh/CSS tải trong bước Turnstile để tránh Cloudflare báo Failure; sẽ bật blockNetworkImage = true sau khi vào player
+                    // Bắt buộc để tải ảnh/CSS trong lúc xác thực Cloudflare Turnstile; chỉ bật blockNetworkImage = true sau khi vào player thật
                     blockNetworkImage = false
                     loadsImagesAutomatically = true
                 }
+                wv.setInitialScale(0)
 
                 wv.setOnKeyListener { _, keyCode, event ->
                     if (event?.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
@@ -1768,7 +1815,8 @@ class SuperembedProvider : MainAPI() {
                     }
 
                     override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
-                        if (finished.get() || popups.size >= 2) return false
+                        // Không tạo popup giả trong khi đang xác thực Cloudflare Turnstile
+                        if (!turnstilePassed.get() || finished.get() || popups.size >= 2) return false
                         val popup = WebView(ctx).apply {
                             settings.javaScriptEnabled = true
                             settings.blockNetworkImage = true
@@ -1802,11 +1850,15 @@ class SuperembedProvider : MainAPI() {
                             }
                             msg == "TURNSTILE_DETECTED" -> {
                                 handler.post {
+                                    if (turnstilePassed.compareAndSet(true, false)) {
+                                        wv.settings.blockNetworkImage = false
+                                        wv.settings.loadsImagesAutomatically = true
+                                    }
                                     if (!cfLogged) {
                                         cfLogged = true
                                         ClipboardLogger.stage("WEBVIEW/CF", "Đang hiện thử thách Cloudflare Turnstile — chờ tự vượt hoặc chạm ô xác minh")
                                     }
-                                    statusBanner.text = "Cloudflare · Tự xác minh hoặc dùng D-pad/chạm vào ô kiểm"
+                                    statusBanner.text = "Cloudflare · Chạm vào ô kiểm hoặc dùng D-pad"
                                     if (tvCursor.visibility != View.VISIBLE) {
                                         tvCursor.visibility = View.VISIBLE
                                         updateCursorPos()
@@ -1816,12 +1868,18 @@ class SuperembedProvider : MainAPI() {
                             }
                             msg == "TURNSTILE_FAILED" -> {
                                 handler.post {
-                                    ClipboardLogger.stage("WEBVIEW/CF_FAIL", "Turnstile báo Failure -> tải lại sạch 1 lần với Referer Superembed")
+                                    turnstilePassed.set(false)
+                                    wv.settings.blockNetworkImage = false
+                                    wv.settings.loadsImagesAutomatically = true
+                                    ClipboardLogger.stage("WEBVIEW/CF_FAIL", "Turnstile báo Failure -> tải lại trang sạch")
                                     if (!cfFailRetried && !finished.get()) {
                                         cfFailRetried = true
                                         statusBanner.text = "Turnstile báo lỗi — đang thử tải lại 1 lần..."
                                         handler.postDelayed({
-                                            if (!finished.get()) wv.loadUrl(pageUrl, mapOf("Referer" to "https://getsuperembed.link/"))
+                                            if (!finished.get()) {
+                                                runCatching { wv.clearCache(false) }
+                                                wv.loadUrl(pageUrl)
+                                            }
                                         }, 2000L)
                                     }
                                 }
@@ -1833,7 +1891,7 @@ class SuperembedProvider : MainAPI() {
                                         runCatching { CookieManager.getInstance().flush() }
                                         wv.settings.blockNetworkImage = true
                                         injectPlayerHooks(wv)
-                                        ClipboardLogger.stage("WEBVIEW/CF_OK", "Đã vượt Cloudflare Turnstile! Đang bắt stream/hoster từ player...")
+                                        ClipboardLogger.stage("WEBVIEW/CF_OK", "Đã vào player Superembed! Đang bắt stream/hoster...")
                                     }
                                     statusBanner.text = "Đã qua Cloudflare — đang dò link phát Superembed..."
                                     if (tvCursor.visibility != View.GONE) tvCursor.visibility = View.GONE
@@ -1857,7 +1915,7 @@ class SuperembedProvider : MainAPI() {
 
                     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                         val u = request?.url?.toString() ?: return null
-                        // Không bao giờ can thiệp/chặn tài nguyên của Cloudflare hoặc trang đang giải Turnstile (tránh lỗi COEP require-corp)
+                        // Không bao giờ can thiệp/chặn tài nguyên của Cloudflare hoặc bất kỳ tài nguyên nào khi Turnstile chưa vượt qua
                         if (u.contains("challenges.cloudflare.com", true) ||
                             u.contains("/cdn-cgi/", true) ||
                             u.contains("cloudflareinsights.com", true)
@@ -1907,17 +1965,18 @@ class SuperembedProvider : MainAPI() {
                             val desc = error?.description?.toString().orEmpty()
                             if (desc.contains("QUIC", true) || error?.errorCode == -1 || error?.errorCode == -6) {
                                 retryCount++
-                                handler.postDelayed({ if (!finished.get()) wv.loadUrl(pageUrl, mapOf("Referer" to "https://getsuperembed.link/")) }, 1200L)
+                                handler.postDelayed({ if (!finished.get()) wv.loadUrl(pageUrl) }, 1200L)
                             }
                         }
                     }
                 }
 
-                container.addView(wv, FrameLayout.LayoutParams(w, h, Gravity.CENTER))
-                container.addView(statusBanner, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-                    topMargin = 28
+                wvBox.addView(wv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                wvBox.addView(tvCursor, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                container.addView(wvBox, FrameLayout.LayoutParams(w, h, Gravity.CENTER))
+                container.addView(topBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                    topMargin = 20
                 })
-                container.addView(tvCursor, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                 CommonActivity.activity?.addContentView(
                     container,
                     ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -1931,14 +1990,20 @@ class SuperembedProvider : MainAPI() {
                         runCatching {
                             wv.evaluateJavascript(
                                 "(function(){" +
+                                "var u=location.href||'';" +
+                                "var ready=document.readyState||'';" +
                                 "var title=(document.title||'');" +
-                                "var bodyTxt=(document.body&&document.body.innerText)?document.body.innerText.slice(0,1200):'';" +
+                                "var bodyTxt=(document.body&&document.body.innerText)?document.body.innerText.slice(0,1500):'';" +
+                                "var htmlHead=document.documentElement?document.documentElement.innerHTML.slice(0,4000):'';" +
                                 "var txt=title+' '+bodyTxt;" +
-                                "var hasCfFrame=!!document.querySelector('iframe[src*=\"challenges.cloudflare.com\"],#challenge-form,.cf-turnstile');" +
-                                "if(/Just a moment|Checking your browser|Verify you are human/i.test(txt)||hasCfFrame){" +
+                                "var hasCfFrame=!!document.querySelector('iframe[src*=\"challenges.cloudflare.com\"],#challenge-form,#challenge-stage,.cf-turnstile,[name=\"cf-turnstile-response\"],script[src*=\"challenges.cloudflare.com\"]');" +
+                                "var hasCfText=/Just a moment|Checking your browser|Verify you are human|that you are not a robot|not a robot|Enable JavaScript and cookies|cf-browser-verification|__cf_chl/i.test(txt+' '+htmlHead);" +
+                                "if(hasCfFrame||hasCfText){" +
                                 "  if(/Verification failed|Failure!|thất bại/i.test(txt)){console.log('TURNSTILE_FAILED');}else{console.log('TURNSTILE_DETECTED');}" +
                                 "  return;" +
                                 "}" +
+                                "var hasPlayerDom=!!document.querySelector('ul.sources-list,.sources-list,#bigPlay,video,.jw-video,[data-hash],[data-id],iframe:not([src*=\"challenges.cloudflare.com\"])');" +
+                                "if(u.indexOf('http')!==0||ready!=='complete'||!hasPlayerDom){return;}" +
                                 "console.log('TURNSTILE_CLEARED');" +
                                 "function fire(el){if(!el)return;try{el.click();}catch(e){}}" +
                                 "if(!window.__triedServers)window.__triedServers={};" +
@@ -1980,7 +2045,7 @@ class SuperembedProvider : MainAPI() {
                 }
                 handler.postDelayed(autoStep, 1800L)
                 handler.postDelayed({ cleanup() }, 90_000L)
-                wv.loadUrl(pageUrl, mapOf("Referer" to "https://getsuperembed.link/"))
+                wv.loadUrl(pageUrl)
             } catch (e: Throwable) {
                 ClipboardLogger.error("WEBVIEW", "Init WebView failed", e)
                 cont.resume(SniffResult(emptyList(), emptyList()))
