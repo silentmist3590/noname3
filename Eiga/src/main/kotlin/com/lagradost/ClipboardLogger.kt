@@ -1,0 +1,41 @@
+package com.lagradost
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
+import com.lagradost.cloudstream3.CommonActivity
+
+/** Gom log vao bo nho, copy vao clipboard bang copy(). */
+object ClipboardLogger {
+    const val DEBUG = true
+    private val buf = StringBuilder()
+    private val main = Handler(Looper.getMainLooper())
+
+    @Synchronized
+    fun log(tag: String, msg: String) {
+        if (!DEBUG) return
+        if (buf.length > 60000) buf.delete(0, 20000)
+        buf.append('[').append(tag).append("] ").append(msg).append('\n')
+    }
+
+    @Synchronized
+    fun clear() { buf.setLength(0) }
+
+    fun copy() {
+        if (!DEBUG) return
+        try {
+            val text = synchronized(this) { buf.toString() }
+            val act = CommonActivity.activity ?: return
+            main.post {
+                try {
+                    val cm = act.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("Eiga log", text))
+                    Toast.makeText(act, "Eiga: da copy log", Toast.LENGTH_SHORT).show()
+                } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {}
+    }
+}
