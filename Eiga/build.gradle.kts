@@ -8,9 +8,9 @@ cloudstream {
     language = "en"
     description = "Pinku Eiga (pinkueiga.net) + phu de OpenSubtitles / SubDL"
     authors = listOf("silentmist3590")
-    version = 1
+    version = 2
     status = 1
-    tvTypes = listOf("Movie", "NSFW", "TvSeries")
+    tvTypes = listOf("NSFW", "TvSeries")
 }
 
 android {
@@ -18,6 +18,16 @@ android {
     compileSdk = 35
     defaultConfig {
         minSdk = 21
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
+    }
+}
+
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
     }
 }
 
