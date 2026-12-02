@@ -15,7 +15,7 @@ class EigaProvider : MainAPI() {
     override var lang = "en"
     override val hasMainPage = true
     override val hasQuickSearch = false
-    override val supportedTypes = setOf(TvType.NSFW, TvType.TvSeries)
+    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     override val mainPage = mainPageOf(
         "/movies?page=" to "Movies",
@@ -83,7 +83,7 @@ class EigaProvider : MainAPI() {
         val isTv = sub.contains("TV", true) || selectFirst(".chip-format")?.text()?.contains("TV", true) == true
         val url = abs(href) ?: return null
         return if (isTv) newTvSeriesSearchResponse(title, url, TvType.TvSeries) { posterUrl = poster; this.year = year }
-        else newMovieSearchResponse(title, url, TvType.NSFW) { posterUrl = poster; this.year = year }
+        else newMovieSearchResponse(title, url, TvType.Movie) { posterUrl = poster; this.year = year }
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
@@ -111,7 +111,7 @@ class EigaProvider : MainAPI() {
                 val url = "$mainUrl/$slug"
                 val poster = abs(r.thumb)
                 if (r.format.equals("TV", true)) newTvSeriesSearchResponse(title, url, TvType.TvSeries) { posterUrl = poster; year = r.year }
-                else newMovieSearchResponse(title, url, TvType.NSFW) { posterUrl = poster; year = r.year }
+                else newMovieSearchResponse(title, url, TvType.Movie) { posterUrl = poster; year = r.year }
             }
         } catch (t: Throwable) {
             ClipboardLogger.log("Search", "loi: $t")
@@ -168,7 +168,7 @@ class EigaProvider : MainAPI() {
                 }
             } else {
                 val all = map.values.flatMap { it.ids }.distinct()
-                newMovieLoadResponse(title, pageUrl, TvType.NSFW,
+                newMovieLoadResponse(title, pageUrl, TvType.Movie,
                     LinkData(eps = all, slug = slug, title = title, year = year, imdb = imdb, tmdb = tmdb).toJson()) {
                     posterUrl = poster; this.year = year; this.plot = plot; recommendations = recs
                 }
