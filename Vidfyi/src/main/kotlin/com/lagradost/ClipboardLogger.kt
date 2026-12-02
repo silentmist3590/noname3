@@ -9,134 +9,104 @@ import android.util.Log
 import com.lagradost.cloudstream3.CommonActivity
 
 /**
- * ClipboardLogger tối ưu cho CloudStream 4.5.2 trên Android TV 7 (API 24) RAM 1GB:
- * - An toàn đa luồng (ArrayDeque được đồng bộ hóa).
- * - Tự động đẩy việc ghi Clipboard về Main Looper (tránh lỗi Can't create handler inside thread).
- * - Debounce (600ms) + giới hạn 14KB để tránh OOM / TransactionTooLargeException trên TV Box 1GB RAM.
+ * ClipboardLogger chuẩn cho VidSrc.fyi (Android 7 TV Box · RAM 1GB):
+ * - Giữ nguyên API init/logAndCopy/reset đang dùng trong VidSrcFyiPlugin & VidSrcFyiProvider.
+ * - Giới hạn tối đa 150 dòng / 14.000 ký tự để tránh Binder TransactionTooLargeException.
+ * - Gom log 600ms (debounce) về Handler(Looper.getMainLooper()) tránh nghẽn Main Thread.
  */
 object ClipboardLogger {
-    private const val TAG = "VidZen"
-    private const val CLIP_LABEL = "VidZen Log"
+    private const val TAG = "VidSrcFyi-Log"
     private const val MAX_LINES = 150
-    private const val MAX_LINE_LENGTH = 240
     private const val MAX_CLIP_CHARS = 14_000
     private const val DEBOUNCE_MS = 600L
 
-    @Volatile
-    var autoCopyEnabled: Boolean = true
-
     private val lock = Any()
-    private val buffer = ArrayDeque<String>(MAX_LINES + 4)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var flushScheduled = false
+    private val lines = ArrayDeque<String>(MAX_LINES + 4)
 
-    private val flushRunnable = Runnable {
-        val snapshot: String
-        synchronized(lock) {
-            flushScheduled = false
-            if (!autoCopyEnabled || buffer.isEmpty()) return@Runnable
-            snapshot = buildBoundedTextLocked()
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var headerLine: String = "=== VidSrc.fyi ==="
+
+    private val copyRunnable = Runnable { flushInternal() }
+
+    fun init(context: Context) {
+        appContext = context.applicationContext ?: context
+    }
+
+    private fun resolveContext(): Context? {
+        appContext?.let { return it }
+        CommonActivity.activity?.applicationContext?.let {
+            appContext = it
+            return it
         }
-        writeClipboardOnMain(snapshot)
+        return runCatching {
+            val at = Class.forName("android.app.ActivityThread")
+            val app = at.getMethod("currentApplication").invoke(null) as? Context
+            app?.also { appContext = it }
+        }.getOrNull()
+    }
+
+    fun reset(header: String = "=== VidSrc.fyi ===") {
+        synchronized(lock) {
+            lines.clear()
+            headerLine = header
+            mainHandler.removeCallbacks(copyRunnable)
+            mainHandler.postDelayed(copyRunnable, DEBOUNCE_MS)
+        }
     }
 
     fun logAndCopy(tag: String, message: String) {
-        val safeMsg = if (message.length > MAX_LINE_LENGTH) {
-            message.take(MAX_LINE_LENGTH) + "…"
-        } else {
-            message
-        }
-        val line = "[$tag] $safeMsg"
-        Log.d(TAG, line)
-
-        if (!autoCopyEnabled) return
-
+        val clean = message.trim()
+        Log.d(TAG, "[$tag] $clean")
         synchronized(lock) {
-            if (buffer.size >= MAX_LINES) {
-                buffer.removeAt(0)
+            if (lines.size >= MAX_LINES) {
+                lines.removeAt(0)
             }
-            buffer.addLast(line)
-            if (!flushScheduled) {
-                flushScheduled = true
-                mainHandler.postDelayed(flushRunnable, DEBOUNCE_MS)
-            }
+            lines.addLast("[$tag] ${clean.take(400)}")
+            mainHandler.removeCallbacks(copyRunnable)
+            mainHandler.postDelayed(copyRunnable, DEBOUNCE_MS)
         }
+    }
+
+    fun stage(tag: String, message: String) = logAndCopy(tag, message)
+
+    fun appContext(): Context? = resolveContext()
+
+    fun error(tag: String, message: String, err: Throwable? = null) {
+        val errMsg = err?.let { "${it.javaClass.simpleName}: ${it.message}" } ?: ""
+        Log.e(TAG, "[$tag] $message $errMsg", err)
+        logAndCopy("ERR/$tag", "$message $errMsg".trim())
     }
 
     fun flushNow() {
-        val snapshot: String
-        synchronized(lock) {
-            mainHandler.removeCallbacks(flushRunnable)
-            flushScheduled = false
-            if (!autoCopyEnabled || buffer.isEmpty()) return
-            snapshot = buildBoundedTextLocked()
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            writeClipboardOnMain(snapshot)
-        } else {
-            mainHandler.post { writeClipboardOnMain(snapshot) }
-        }
+        mainHandler.removeCallbacks(copyRunnable)
+        flushInternal()
     }
 
-    fun reset() {
-        synchronized(lock) {
-            mainHandler.removeCallbacks(flushRunnable)
-            flushScheduled = false
-            buffer.clear()
-        }
-        if (autoCopyEnabled) {
-            mainHandler.post { writeClipboardOnMain("") }
-        }
-    }
-
-    private fun buildBoundedTextLocked(): String {
-        val sb = StringBuilder(4096)
-        // Giữ các dòng log mới nhất trong giới hạn 14KB Binder-safe
-        val lines = buffer.toList()
-        var startIdx = 0
-        var total = 0
-        for (i in lines.indices.reversed()) {
-            val len = lines[i].length + 1
-            if (total + len > MAX_CLIP_CHARS) {
-                startIdx = i + 1
-                break
+    private fun flushInternal() {
+        val ctx = resolveContext() ?: return
+        val snapshot = synchronized(lock) {
+            if (lines.isEmpty()) return@synchronized headerLine
+            val sb = StringBuilder(headerLine.length + lines.size * 64)
+            sb.append(headerLine).append('\n')
+            for (line in lines) {
+                if (sb.length + line.length + 1 > MAX_CLIP_CHARS) {
+                    val remain = MAX_CLIP_CHARS - sb.length - 1
+                    if (remain > 20) sb.append(line.take(remain))
+                    break
+                }
+                sb.append(line).append('\n')
             }
-            total += len
+            sb.toString()
         }
-        for (i in startIdx until lines.size) {
-            if (sb.isNotEmpty()) sb.append('\n')
-            sb.append(lines[i])
-        }
-        return sb.toString()
-    }
-
-    fun appContext(): Context? {
-        CommonActivity.activity?.let { return it.applicationContext }
-        try {
-            val at = Class.forName("android.app.ActivityThread")
-            val app = at.getMethod("currentApplication").invoke(null) as? Context
-            if (app != null) return app
-        } catch (_: Throwable) {
-        }
-        for (cls in listOf("com.lagradost.cloudstream3.CloudStreamApp", "com.lagradost.cloudstream3.AcraApplication")) {
-            try {
-                val c = Class.forName(cls)
-                val comp = c.getField("Companion").get(null)
-                val ctx = comp.javaClass.getMethod("getContext").invoke(comp) as? Context
-                if (ctx != null) return ctx
-            } catch (_: Throwable) {
+        mainHandler.post {
+            runCatching {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("vidsrc_fyi_logs", snapshot))
             }
-        }
-        return null
-    }
-
-    private fun writeClipboardOnMain(text: String) {
-        val ctx = CommonActivity.activity ?: appContext() ?: return
-        try {
-            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-            cm.setPrimaryClip(ClipData.newPlainText(CLIP_LABEL, text))
-        } catch (t: Throwable) {
-            Log.e(TAG, "Clipboard write error: ${t.message}")
         }
     }
 }
