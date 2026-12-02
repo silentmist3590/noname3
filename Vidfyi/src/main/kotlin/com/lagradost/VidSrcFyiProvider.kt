@@ -2,31 +2,733 @@ package com.lagradost
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.os.SystemClock
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import okhttp3.Dns
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.net.URLEncoder
+import java.net.UnknownHostException
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import java.util.Collections
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.GZIPInputStream
+import java.util.zip.ZipInputStream
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
+
+/**
+ * Bộ giải DNS IPv4-ưu-tiên + DoH (1.1.1.1 & 8.8.8.8) cho VidSrc.fyi (Android 7 TV Box):
+ * - Tránh kẹt IPv6 hoặc DNS nhà mạng chặn vidsrc.fyi / vidsrc.sh / OpenSubtitles / SubDL / TMDB.
+ */
+private object VidSrcFyiDns {
+    private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
+    private const val TTL_MS = 300_000L
+
+    private val dohClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
+
+    val ipv4SystemFirst: Dns = Dns { hostname -> lookup(hostname, preferDohFirst = false) }
+    val dohFirst: Dns = Dns { hostname -> lookup(hostname, preferDohFirst = true) }
+
+    private fun isIpLiteral(host: String): Boolean =
+        host.all { it.isDigit() || it == '.' } || host.contains(':')
+
+    private fun isUsableIpv4(addr: InetAddress): Boolean =
+        addr is Inet4Address && !addr.isLoopbackAddress && !addr.isAnyLocalAddress
+
+    private fun lookup(hostname: String, preferDohFirst: Boolean): List<InetAddress> {
+        if (isIpLiteral(hostname)) return Dns.SYSTEM.lookup(hostname)
+        val now = System.currentTimeMillis()
+        if (!preferDohFirst) {
+            cache[hostname]?.let { (ts, list) ->
+                if (now - ts < TTL_MS && list.isNotEmpty()) return list
+            }
+        }
+        if (preferDohFirst) {
+            val doh = queryDoh(hostname)
+            if (doh.isNotEmpty()) {
+                cache[hostname] = now to doh
+                return doh
+            }
+        }
+        val sysAll = runCatching { Dns.SYSTEM.lookup(hostname) }.getOrNull().orEmpty()
+        val sysV4 = sysAll.filter { isUsableIpv4(it) }
+        if (sysV4.isNotEmpty() && !preferDohFirst) {
+            cache[hostname] = now to sysV4
+            return sysV4
+        }
+        if (!preferDohFirst) {
+            val doh = queryDoh(hostname)
+            if (doh.isNotEmpty()) {
+                cache[hostname] = now to doh
+                return doh
+            }
+        }
+        if (sysV4.isNotEmpty()) return sysV4
+        if (sysAll.isNotEmpty()) return sysAll
+        throw UnknownHostException("DNS failed: $hostname")
+    }
+
+    private fun queryDoh(hostname: String): List<InetAddress> {
+        val encoded = URLEncoder.encode(hostname, "UTF-8")
+        val endpoints = listOf(
+            "https://1.1.1.1/dns-query?name=$encoded&type=A",
+            "https://8.8.8.8/resolve?name=$encoded&type=A"
+        )
+        for (ep in endpoints) {
+            val addrs = runCatching {
+                val req = Request.Builder().url(ep).header("Accept", "application/dns-json").build()
+                dohClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use emptyList()
+                    val json = JSONObject(resp.body?.string().orEmpty())
+                    val ans = json.optJSONArray("Answer") ?: return@use emptyList()
+                    val out = ArrayList<InetAddress>(ans.length())
+                    for (i in 0 until ans.length()) {
+                        val item = ans.optJSONObject(i) ?: continue
+                        if (item.optInt("type", 0) != 1) continue
+                        val ip = item.optString("data").trim()
+                        if (ip.isEmpty()) continue
+                        val addr = InetAddress.getByName(ip)
+                        if (isUsableIpv4(addr)) out.add(addr)
+                    }
+                    out
+                }
+            }.getOrNull().orEmpty()
+            if (addrs.isNotEmpty()) return addrs
+        }
+        return emptyList()
+    }
+}
+
+/**
+ * Server HTTP nội bộ 127.0.0.1 (LRU 16 mục ~2MB) giải nén .zip (SubDL) & .gz (OpenSubtitles) về UTF-8 thuần cho ExoPlayer.
+ */
+private object VidSrcFyiSubServer {
+    private const val MAX_CACHE_ITEMS = 16
+    private val lock = Any()
+    private val counter = AtomicInteger(0)
+    private val cache = object : LinkedHashMap<String, Pair<String, ByteArray>>(20, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, ByteArray>>?): Boolean {
+            return size > MAX_CACHE_ITEMS
+        }
+    }
+
+    @Volatile
+    private var boundPort: Int = -1
+
+    private fun ensureStarted(): Int {
+        if (boundPort > 0) return boundPort
+        synchronized(lock) {
+            if (boundPort > 0) return boundPort
+            val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+            boundPort = server.localPort
+            val worker = Thread {
+                while (true) {
+                    val sock = try { server.accept() } catch (_: Throwable) { break }
+                    handleSocket(sock)
+                }
+            }
+            worker.name = "VidSrcFyi-SubServer"
+            worker.isDaemon = true
+            worker.start()
+            return boundPort
+        }
+    }
+
+    private fun handleSocket(sock: Socket) {
+        try {
+            sock.soTimeout = 3000
+            val reader = sock.getInputStream().bufferedReader(Charsets.UTF_8)
+            val reqLine = reader.readLine() ?: return
+            var headerLines = 0
+            while (headerLines < 32) {
+                val h = reader.readLine() ?: break
+                if (h.isEmpty()) break
+                headerLines++
+            }
+            val parts = reqLine.split(' ')
+            val method = parts.getOrNull(0)?.uppercase() ?: "GET"
+            val path = parts.getOrNull(1)?.substringBefore('?') ?: ""
+            val key = path.substringAfterLast('/')
+            val entry = synchronized(lock) { cache[key] }
+
+            val out = sock.getOutputStream()
+            if (entry == null) {
+                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            } else {
+                val (mime, bytes) = entry
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                out.write(hdr.toByteArray(Charsets.US_ASCII))
+                if (method != "HEAD") out.write(bytes)
+            }
+            out.flush()
+        } catch (_: Throwable) {
+        } finally {
+            try { sock.close() } catch (_: Throwable) {}
+        }
+    }
+
+    fun hostSubtitle(ext: String, utf8Bytes: ByteArray): String? {
+        return try {
+            val port = ensureStarted()
+            val cleanExt = ext.lowercase().let { if (it in listOf("srt", "vtt", "ass", "ssa")) it else "srt" }
+            val mime = when (cleanExt) {
+                "vtt" -> "text/vtt; charset=utf-8"
+                "ass", "ssa" -> "text/x-ssa; charset=utf-8"
+                else -> "application/x-subrip; charset=utf-8"
+            }
+            val key = "sub_${counter.incrementAndGet()}.$cleanExt"
+            synchronized(lock) { cache[key] = mime to utf8Bytes }
+            "http://127.0.0.1:$port/sub/$key"
+        } catch (_: Throwable) {
+            null
+        }
+    }
+}
+
+/**
+ * Bộ tìm & giải nén phụ đề song song cho VidSrc.fyi (thuần OkHttp + ExecutorService):
+ * - 02 Tiếng Việt + 01 Tiếng Anh từ OpenSubtitles (rest.opensubtitles.org + Stremio v3 fallback).
+ * - 02 Tiếng Việt + 01 Tiếng Anh từ SubDL (hỗ trợ keyless qua subdl.com + giải nén ZIP).
+ * - Tự giải nén .zip / .gz, bỏ qua .rar / .7z để thử bản khác, chuẩn hóa UTF-8 / Windows-1258.
+ */
+private object VidSrcFyiSubtitles {
+    private const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
+    private const val MAX_ARCHIVE_BYTES = 2_097_152
+    private const val TARGET_OS_VI = 2
+    private const val TARGET_OS_EN = 1
+    private const val TARGET_SD_VI = 2
+    private const val TARGET_SD_EN = 1
+    private const val BROWSER_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private const val TMDB_BASE = "https://tmdb-proxy.silentmist3590.workers.dev/3"
+    private const val TMDB_KEY = "c3d997893bf55c01f39f821b53781547"
+    private const val TMDB_TOKEN =
+        "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJiYmYxODFkOTRiMzk2MTg1ZDBhYmQ5NzA5M2ZkNDhlMCIsIm5iZiI6MTY5MjUzNzk2MS45MTgwMDAyLCJzdWIiOiI2NGUyMTQ2OTM3MTA5NzAxMWM1NDk3YjgiLCJzY29wZXMiOlsiYXBpX3JlYWQiXSwidmVyc2lvbiI6MX0.t4GsujVl9LceOrnPmx-WDdncTSAx60QBLAoaiuTCvXI"
+
+    data class SubCandidate(
+        val langCode: String,
+        val label: String,
+        val url: String,
+        val source: String,
+        val score: Int
+    )
+
+    fun isVietnameseLabel(raw: String): Boolean {
+        val s = raw.trim().lowercase()
+        return s == "vi" || s == "vie" || s.contains("viet") || s.contains("tiếng việt") || s.contains("tieng viet")
+    }
+
+    fun normalizeLang(raw: String): String {
+        val s = raw.trim().lowercase()
+        return when {
+            s == "vi" || s == "vie" || s.contains("viet") -> "vi"
+            s == "en" || s == "eng" || s.contains("english") -> "en"
+            else -> s
+        }
+    }
+
+    fun submitAll(
+        pool: ExecutorService,
+        clients: List<OkHttpClient>,
+        imdbId: String?,
+        tmdbId: String?,
+        title: String?,
+        year: Int?,
+        season: Int?,
+        episode: Int?,
+        isTv: Boolean
+    ): List<Future<List<SubCandidate>>> {
+        ClipboardLogger.logAndCopy("SUBS", "Tìm song song 2 VI + 1 EN (OpenSubs & SubDL) | imdb=${imdbId ?: "-"} tmdb=${tmdbId ?: "-"} title=${title ?: "-"}")
+        return listOf(
+            pool.submit(Callable { fromOpenSubtitlesQuota(clients, imdbId, tmdbId, title, season, episode, isTv, "vie", TARGET_OS_VI) }),
+            pool.submit(Callable { fromOpenSubtitlesQuota(clients, imdbId, tmdbId, title, season, episode, isTv, "eng", TARGET_OS_EN) }),
+            pool.submit(Callable { fromSubDLQuota(clients, imdbId, tmdbId, title, year, season, episode, isTv) })
+        )
+    }
+
+    fun collectAndSort(futures: List<Future<List<SubCandidate>>>): List<SubCandidate> {
+        val merged = ArrayList<SubCandidate>(8)
+        val deadline = System.currentTimeMillis() + 9_000L
+        for (f in futures) {
+            val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(350L)
+            val list = runCatching { f.get(rem, TimeUnit.MILLISECONDS) }.getOrNull() ?: emptyList()
+            merged.addAll(list)
+        }
+        val sorted = merged
+            .distinctBy { it.url }
+            .sortedWith(compareBy<SubCandidate> { if (it.langCode == "vi") 0 else 1 }.thenByDescending { it.score })
+
+        val osVi = sorted.count { it.source == "OpenSubs" && it.langCode == "vi" }
+        val osEn = sorted.count { it.source == "OpenSubs" && it.langCode == "en" }
+        val sdVi = sorted.count { it.source == "SubDL" && it.langCode == "vi" }
+        val sdEn = sorted.count { it.source == "SubDL" && it.langCode == "en" }
+        ClipboardLogger.logAndCopy("SUBS/RESULT", "Tổng ${sorted.size} phụ đề | OpenSubs: VI=$osVi EN=$osEn | SubDL: VI=$sdVi EN=$sdEn")
+        return sorted
+    }
+
+    private fun httpGetBytes(clients: List<OkHttpClient>, url: String, headers: Map<String, String> = emptyMap()): ByteArray? {
+        for (client in clients) {
+            val res = runCatching {
+                val rb = Request.Builder().url(url).header("User-Agent", BROWSER_UA)
+                headers.forEach { (k, v) -> rb.header(k, v) }
+                client.newCall(rb.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val body = resp.body ?: return@use null
+                    readBoundedBytes(body.byteStream(), MAX_ARCHIVE_BYTES)
+                }
+            }.getOrNull()
+            if (res != null && res.isNotEmpty()) return res
+        }
+        return null
+    }
+
+    private fun httpGetText(clients: List<OkHttpClient>, url: String, headers: Map<String, String> = emptyMap()): String? =
+        httpGetBytes(clients, url, headers)?.toString(Charsets.UTF_8)
+
+    private fun readBoundedBytes(stream: InputStream, limit: Int): ByteArray {
+        val buf = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        var total = 0
+        while (total < limit) {
+            val n = stream.read(buf, 0, minOf(buf.size, limit - total))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
+    private fun decodeTextBytes(bytes: ByteArray): String {
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        }
+        return try {
+            val dec = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            dec.decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (_: Throwable) {
+            runCatching { String(bytes, Charset.forName("windows-1258")) }.getOrElse { String(bytes, Charsets.UTF_8) }
+        }
+    }
+
+    private fun looksLikeSubtitle(text: String): Boolean {
+        val sample = text.trimStart().take(4096)
+        if (sample.length < 16) return false
+        val low = sample.lowercase()
+        if (low.startsWith("<!doctype") || low.startsWith("<html") || low.startsWith("{")) return false
+        return sample.contains("-->") || low.startsWith("webvtt") || low.contains("[events]") || low.contains("dialogue:")
+    }
+
+    private fun detectExt(text: String, fileName: String = ""): String {
+        val lower = fileName.lowercase()
+        val head = text.trimStart()
+        return when {
+            head.startsWith("WEBVTT", true) || lower.endsWith(".vtt") -> "vtt"
+            head.contains("[Script Info]", true) || lower.endsWith(".ass") -> "ass"
+            lower.endsWith(".ssa") -> "ssa"
+            else -> "srt"
+        }
+    }
+
+    private fun extractAndHostSubtitle(
+        clients: List<OkHttpClient>,
+        url: String,
+        headers: Map<String, String>,
+        season: Int?,
+        episode: Int?,
+        sourceTag: String
+    ): String? {
+        val raw = httpGetBytes(clients, url, headers) ?: return null
+        if (raw.size < 16) return null
+
+        // 1. Giải nén ZIP (SubDL)
+        if (raw.size >= 4 && raw[0] == 0x50.toByte() && raw[1] == 0x4B.toByte()) {
+            var bestScore = -1
+            var bestExt = "srt"
+            var bestText: String? = null
+            try {
+                ZipInputStream(ByteArrayInputStream(raw)).use { zis ->
+                    while (true) {
+                        val entry = zis.nextEntry ?: break
+                        if (entry.isDirectory) continue
+                        val name = entry.name.lowercase()
+                        if (name.contains("__macosx") || name.contains("sample")) continue
+                        if (!name.endsWith(".srt") && !name.endsWith(".vtt") && !name.endsWith(".ass") && !name.endsWith(".ssa")) continue
+                        val entryBytes = readBoundedBytes(zis, MAX_ARCHIVE_BYTES)
+                        val text = decodeTextBytes(entryBytes)
+                        if (!looksLikeSubtitle(text)) continue
+                        var score = when {
+                            name.endsWith(".srt") -> 40
+                            name.endsWith(".vtt") -> 35
+                            else -> 25
+                        }
+                        if (episode != null) {
+                            val ep2 = episode.toString().padStart(2, '0')
+                            val s2 = (season ?: 1).toString().padStart(2, '0')
+                            if (Regex("(s0?$s2.?e0?$ep2|\\b${season ?: 1}x0?$ep2\\b|\\be$ep2\\b)").containsMatchIn(name)) {
+                                score += 200
+                            }
+                        }
+                        score += minOf(entryBytes.size / 1024, 150)
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestExt = detectExt(text, name)
+                            bestText = text
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                return null
+            }
+            val finalSub = bestText ?: return null
+            return VidSrcFyiSubServer.hostSubtitle(bestExt, finalSub.toByteArray(Charsets.UTF_8))
+        }
+
+        // 2. Giải nén GZIP (OpenSubtitles .gz)
+        if (raw.size >= 2 && raw[0] == 0x1F.toByte() && raw[1] == 0x8B.toByte()) {
+            return try {
+                val unzipped = GZIPInputStream(ByteArrayInputStream(raw)).use { readBoundedBytes(it, MAX_ARCHIVE_BYTES) }
+                val text = decodeTextBytes(unzipped)
+                if (!looksLikeSubtitle(text)) return null
+                VidSrcFyiSubServer.hostSubtitle(detectExt(text), text.toByteArray(Charsets.UTF_8))
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        // 3. Bỏ qua file nén RAR / 7z để thử bản khác
+        val isRar = raw.size >= 4 && raw[0] == 0x52.toByte() && raw[1] == 0x61.toByte() && raw[2] == 0x72.toByte() && raw[3] == 0x21.toByte()
+        val is7z = raw.size >= 6 && raw[0] == 0x37.toByte() && raw[1] == 0x7A.toByte() && raw[2] == 0xBC.toByte() && raw[3] == 0xAF.toByte()
+        if (isRar || is7z) {
+            ClipboardLogger.logAndCopy("SUBS", "$sourceTag bỏ qua file nén ${if (isRar) "RAR" else "7z"}, tìm bản khác")
+            return null
+        }
+
+        // 4. Văn bản phụ đề thuần
+        val text = decodeTextBytes(raw)
+        if (!looksLikeSubtitle(text)) return null
+        return VidSrcFyiSubServer.hostSubtitle(detectExt(text), text.toByteArray(Charsets.UTF_8))
+    }
+
+    fun resolveMetaFromTmdb(
+        clients: List<OkHttpClient>,
+        tmdbId: String?,
+        title: String?,
+        isTv: Boolean
+    ): Triple<String?, String?, Int?> {
+        val kind = if (isTv) "tv" else "movie"
+        if (!tmdbId.isNullOrBlank() && tmdbId.all { it.isDigit() }) {
+            val urls = listOf(
+                "$TMDB_BASE/$kind/$tmdbId?api_key=$TMDB_KEY&append_to_response=external_ids",
+                "https://api.themoviedb.org/3/$kind/$tmdbId?append_to_response=external_ids&language=en-US",
+                "https://api.tmdb.org/3/$kind/$tmdbId?append_to_response=external_ids&language=en-US"
+            )
+            for (u in urls) {
+                val hdrs = if (u.contains("api_key=")) emptyMap() else mapOf("Authorization" to "Bearer $TMDB_TOKEN", "Accept" to "application/json")
+                val txt = httpGetText(clients, u, hdrs) ?: continue
+                val obj = runCatching { JSONObject(txt) }.getOrNull() ?: continue
+                val imdb = obj.optString("imdb_id").ifBlank { obj.optJSONObject("external_ids")?.optString("imdb_id").orEmpty() }
+                    .takeIf { it.startsWith("tt") }
+                val resolvedTitle = obj.optString("title").ifBlank { obj.optString("name") }.takeIf { it.isNotBlank() }
+                val resolvedYear = obj.optString("release_date").ifBlank { obj.optString("first_air_date") }.take(4).toIntOrNull()
+                if (imdb != null || resolvedTitle != null) {
+                    return Triple(imdb, resolvedTitle, resolvedYear)
+                }
+            }
+        }
+        return Triple(null, title, null)
+    }
+
+    private fun fromOpenSubtitlesQuota(
+        clients: List<OkHttpClient>,
+        imdbId: String?,
+        tmdbId: String?,
+        title: String?,
+        season: Int?,
+        episode: Int?,
+        isTv: Boolean,
+        osLang: String,
+        quota: Int
+    ): List<SubCandidate> {
+        val norm = if (osLang == "vie") "vi" else "en"
+        val labelBase = if (norm == "vi") "Tiếng Việt" else "English"
+        val effImdb = imdbId ?: resolveMetaFromTmdb(clients, tmdbId, title, isTv).first
+        val out = ArrayList<SubCandidate>(quota)
+
+        val imdbDigits = effImdb?.removePrefix("tt")?.trim()?.takeIf { it.all { ch -> ch.isDigit() } }
+        if (!imdbDigits.isNullOrBlank()) {
+            val restUrls = if (season != null && episode != null) {
+                listOf(
+                    "https://rest.opensubtitles.org/search/episode-$episode/imdbid-$imdbDigits/season-$season/sublanguageid-$osLang",
+                    "https://rest.opensubtitles.org/search/imdbid-$imdbDigits/sublanguageid-$osLang"
+                )
+            } else {
+                listOf("https://rest.opensubtitles.org/search/imdbid-$imdbDigits/sublanguageid-$osLang")
+            }
+            for (restUrl in restUrls) {
+                if (out.size >= quota) break
+                val jsonText = httpGetText(clients, restUrl, mapOf("User-Agent" to "TemporaryUserAgent", "X-User-Agent" to "TemporaryUserAgent"))
+                    ?: continue
+                if (!jsonText.trimStart().startsWith("[")) continue
+                val arr = runCatching { JSONArray(jsonText) }.getOrNull() ?: continue
+                val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                    .sortedWith(
+                        compareBy<JSONObject> {
+                            when (it.optString("SubFormat", "").lowercase()) {
+                                "srt", "vtt" -> 0
+                                else -> 1
+                            }
+                        }.thenByDescending { it.optString("SubDownloadsCnt").toIntOrNull() ?: 0 }
+                    )
+                for (item in items) {
+                    if (out.size >= quota) break
+                    val fmt = item.optString("SubFormat").lowercase()
+                    if (fmt.isNotBlank() && fmt !in listOf("srt", "vtt", "ass", "ssa")) continue
+                    val idFile = item.optString("IDSubtitleFile")
+                    val gzLink = item.optString("SubDownloadLink")
+                    val stremioUtf8 = if (idFile.isNotBlank()) {
+                        "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/$idFile"
+                    } else ""
+                    val hosted = (if (stremioUtf8.isNotBlank()) extractAndHostSubtitle(clients, stremioUtf8, emptyMap(), season, episode, "OpenSubs") else null)
+                        ?: (if (gzLink.startsWith("http")) extractAndHostSubtitle(clients, gzLink, emptyMap(), season, episode, "OpenSubs") else null)
+                        ?: continue
+                    val idx = out.size + 1
+                    out.add(SubCandidate(norm, "$labelBase #$idx [OpenSubs]", hosted, "OpenSubs", 150 - idx))
+                }
+            }
+        }
+
+        if (out.size < quota && !effImdb.isNullOrBlank()) {
+            val mediaKey = if (season != null && episode != null) "series/$effImdb:$season:$episode" else "movie/$effImdb"
+            val jsonText = httpGetText(clients, "https://opensubtitles-v3.strem.io/subtitles/$mediaKey.json")
+            if (!jsonText.isNullOrBlank()) {
+                val arr = runCatching { JSONObject(jsonText).optJSONArray("subtitles") }.getOrNull()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        if (out.size >= quota) break
+                        val o = arr.optJSONObject(i) ?: continue
+                        val code = normalizeLang(o.optString("lang"))
+                        if (code != norm) continue
+                        val url = o.optString("url")
+                        if (!url.startsWith("http")) continue
+                        val hosted = extractAndHostSubtitle(clients, url, emptyMap(), season, episode, "OpenSubs-v3") ?: continue
+                        val idx = out.size + 1
+                        out.add(SubCandidate(norm, "$labelBase #$idx [OpenSubs]", hosted, "OpenSubs", 130 - idx))
+                    }
+                }
+            }
+        }
+
+        return out
+    }
+
+    private fun fromSubDLQuota(
+        clients: List<OkHttpClient>,
+        imdbId: String?,
+        tmdbId: String?,
+        title: String?,
+        year: Int?,
+        season: Int?,
+        episode: Int?,
+        isTv: Boolean
+    ): List<SubCandidate> {
+        val out = ArrayList<SubCandidate>(TARGET_SD_VI + TARGET_SD_EN)
+        val resolved = if (imdbId.isNullOrBlank() || title.isNullOrBlank()) resolveMetaFromTmdb(clients, tmdbId, title, isTv) else Triple(imdbId, title, year)
+        val effImdb = imdbId ?: resolved.first
+        val effTitle = title ?: resolved.second
+        val effYear = year ?: resolved.third
+
+        if (SUBDL_API_KEY.isNotBlank()) {
+            val params = ArrayList<String>()
+            params.add("api_key=${URLEncoder.encode(SUBDL_API_KEY, "UTF-8")}")
+            when {
+                !effImdb.isNullOrBlank() -> params.add("imdb_id=$effImdb")
+                !tmdbId.isNullOrBlank() && tmdbId.all { it.isDigit() } -> params.add("tmdb_id=$tmdbId")
+                !effTitle.isNullOrBlank() -> params.add("film_name=${URLEncoder.encode(effTitle, "UTF-8")}")
+            }
+            if (isTv) {
+                params.add("type=tv")
+                if (season != null) params.add("season_number=$season")
+                if (episode != null) params.add("episode_number=$episode")
+            } else {
+                params.add("type=movie")
+            }
+            params.add("languages=VI,EN")
+            params.add("subs_per_page=20")
+            val jsonText = httpGetText(clients, "https://api.subdl.com/api/v1/subtitles?${params.joinToString("&")}")
+            if (!jsonText.isNullOrBlank()) {
+                val arr = runCatching { JSONObject(jsonText).optJSONArray("subtitles") }.getOrNull()
+                if (arr != null) {
+                    var viCount = 0
+                    var enCount = 0
+                    for (i in 0 until arr.length()) {
+                        if (viCount >= TARGET_SD_VI && enCount >= TARGET_SD_EN) break
+                        val o = arr.optJSONObject(i) ?: continue
+                        val code = normalizeLang(o.optString("lang").ifBlank { o.optString("language") })
+                        if (code == "vi" && viCount >= TARGET_SD_VI) continue
+                        if (code == "en" && enCount >= TARGET_SD_EN) continue
+                        if (code != "vi" && code != "en") continue
+                        val rawUrl = o.optString("url").ifBlank { o.optString("download_url") }
+                        if (rawUrl.isBlank()) continue
+                        val full = when {
+                            rawUrl.startsWith("http") -> rawUrl
+                            rawUrl.startsWith("/") -> "https://dl.subdl.com$rawUrl"
+                            else -> "https://dl.subdl.com/$rawUrl"
+                        }
+                        val hosted = extractAndHostSubtitle(clients, full, mapOf("Referer" to "https://subdl.com/"), season, episode, "SubDL") ?: continue
+                        if (code == "vi") {
+                            viCount++
+                            out.add(SubCandidate("vi", "Tiếng Việt #$viCount [SubDL]", hosted, "SubDL", 145 - viCount))
+                        } else {
+                            enCount++
+                            out.add(SubCandidate("en", "English #$enCount [SubDL]", hosted, "SubDL", 95 - enCount))
+                        }
+                    }
+                    if (out.isNotEmpty()) return out
+                }
+            }
+        }
+
+        val pageBase = resolveSubDLPageUrl(clients, effImdb, effTitle, effYear, isTv) ?: return out
+        val cleanBase = pageBase.trimEnd('/')
+        var viCount = 0
+        for (dl in scrapeSubDLLangLinks(clients, "$cleanBase/vietnamese", episode)) {
+            if (viCount >= TARGET_SD_VI) break
+            val hosted = extractAndHostSubtitle(clients, dl, mapOf("Referer" to "$cleanBase/vietnamese"), season, episode, "SubDL") ?: continue
+            viCount++
+            out.add(SubCandidate("vi", "Tiếng Việt #$viCount [SubDL]", hosted, "SubDL", 140 - viCount))
+        }
+        var enCount = 0
+        for (dl in scrapeSubDLLangLinks(clients, "$cleanBase/english", episode)) {
+            if (enCount >= TARGET_SD_EN) break
+            val hosted = extractAndHostSubtitle(clients, dl, mapOf("Referer" to "$cleanBase/english"), season, episode, "SubDL") ?: continue
+            enCount++
+            out.add(SubCandidate("en", "English #$enCount [SubDL]", hosted, "SubDL", 90 - enCount))
+        }
+        return out
+    }
+
+    private fun resolveSubDLPageUrl(
+        clients: List<OkHttpClient>,
+        imdbId: String?,
+        title: String?,
+        year: Int?,
+        isTv: Boolean
+    ): String? {
+        val queries = ArrayList<String>(3)
+        if (!imdbId.isNullOrBlank()) queries.add(imdbId)
+        if (!title.isNullOrBlank()) {
+            val clean = title.replace(Regex("\\s*\\((?:19|20)\\d{2}\\)\\s*$"), "").trim()
+            if (year != null && year > 1900) queries.add("$clean $year")
+            queries.add(clean)
+        }
+        val kindPath = if (isTv) "tv" else "movie"
+        for (q in queries.distinct()) {
+            val encoded = URLEncoder.encode(q, "UTF-8")
+            val html = httpGetText(clients, "https://subdl.com/search/$encoded") ?: continue
+            val candidates = Regex("href=\"(https://subdl\\.com/subtitle/sd[^\"'\\s]+|/subtitle/sd[^\"'\\s]+)\"")
+                .findAll(html)
+                .map { m ->
+                    val u = m.groupValues[1]
+                    if (u.startsWith("http")) u else "https://subdl.com$u"
+                }
+                .distinct()
+                .toList()
+            if (candidates.isEmpty()) continue
+            return candidates.firstOrNull { isTv && it.contains("/tv/") }
+                ?: candidates.firstOrNull { !isTv && !it.contains("/tv/") }
+                ?: candidates.firstOrNull { it.contains("/$kindPath/") }
+                ?: candidates.first()
+        }
+        return null
+    }
+
+    private fun scrapeSubDLLangLinks(clients: List<OkHttpClient>, pageUrl: String, episode: Int?): List<String> {
+        val html = httpGetText(clients, pageUrl) ?: return emptyList()
+        val matches = Regex("href=\"(https://dl\\.subdl\\.com/subtitle/[^\"'\\s]+)\"").findAll(html).toList()
+        val scored = ArrayList<Pair<Int, String>>(matches.size)
+        val epTag = episode?.let { "e" + it.toString().padStart(2, '0') }
+        for (m in matches) {
+            val dl = m.groupValues[1]
+            val ctx = html.substring((m.range.first - 500).coerceAtLeast(0), m.range.first).lowercase()
+            var score = 10
+            if (epTag != null && (ctx.contains(epTag) || ctx.contains("complete"))) score += 50
+            if (ctx.contains("hearing impaired") || ctx.contains("sdh")) score -= 5
+            scored.add(score to dl)
+        }
+        return scored.sortedByDescending { it.first }.map { it.second }
+    }
+}
 
 class VidSrcFyiProvider : MainAPI() {
     override var mainUrl = "https://vidsrc.fyi"
@@ -37,14 +739,19 @@ class VidSrcFyiProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     private val ua =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private val fallbackUa =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
 
-    // TMDB Proxy + Fallback Hosts chống chặn DNS
+    @Volatile
+    private var lastSolvedWebUa: String? = null
+
     private val tmdbHosts = listOf(
         "https://tmdb-proxy.silentmist3590.workers.dev/3",
         "https://api.tmdb.org/3",
         "https://api.themoviedb.org/3"
     )
+    @Volatile
     private var tmdbPrefer = 0
 
     private val tmdbKeys = listOf(
@@ -58,13 +765,45 @@ class VidSrcFyiProvider : MainAPI() {
 
     private val imdbCache = ConcurrentHashMap<Int, String>()
 
-    // Domain quảng cáo & anti-devtool cần chặn trong WebView (KHÔNG chặn Turnstile / WASM / stream API)
+    // Domain quảng cáo & anti-devtool cần chặn SAU KHI vượt Turnstile (không chặn Cloudflare / WASM / stream API)
     private val blockedWebViewDomains = listOf(
         "createlouisville.org", "tagivi.com", "histats.com", "acscdn.com",
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
         "popads.net", "onclickads.net", "propellerads.com", "popcash.net",
         "adsterra.com", "adcash.com", "rtmark.net", "disable-devtool"
     )
+
+    private val httpClients: List<OkHttpClient> by lazy {
+        val primary = app.baseClient.newBuilder()
+            .dns(VidSrcFyiDns.ipv4SystemFirst)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+        val fallback = app.baseClient.newBuilder()
+            .dns(VidSrcFyiDns.dohFirst)
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .apply {
+                runCatching {
+                    val tm = object : X509TrustManager {
+                        override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                    }
+                    val sc = SSLContext.getInstance("TLS")
+                    sc.init(null, arrayOf<TrustManager>(tm), SecureRandom())
+                    sslSocketFactory(sc.socketFactory, tm)
+                    hostnameVerifier(HostnameVerifier { _, _ -> true })
+                }
+            }
+            .build()
+        listOf(primary, fallback)
+    }
 
     override val mainPage = mainPageOf(
         "/trending/movie/week" to "Trending Movies",
@@ -75,6 +814,29 @@ class VidSrcFyiProvider : MainAPI() {
         "/tv/popular" to "Popular TV Shows",
         "/tv/top_rated" to "Top Rated TV Shows"
     )
+
+    private fun httpSync(url: String, headers: Map<String, String> = emptyMap()): Triple<Int, String, String>? {
+        for (client in httpClients) {
+            for (altUa in listOf<String?>(null, fallbackUa)) {
+                val res = runCatching {
+                    val rb = Request.Builder().url(url)
+                    headers.forEach { (k, v) ->
+                        if (altUa != null && k.equals("User-Agent", true)) rb.header(k, altUa) else rb.header(k, v)
+                    }
+                    if (headers.keys.none { it.equals("User-Agent", true) }) {
+                        rb.header("User-Agent", altUa ?: ua)
+                    }
+                    client.newCall(rb.build()).execute().use { resp ->
+                        val body = runCatching { resp.peekBody(512_000).string() }.getOrDefault("")
+                        Triple(resp.code, resp.request.url.toString(), body)
+                    }
+                }.getOrNull()
+                if (res != null && res.first in 200..399) return res
+                if (res == null || (res.first != 403 && res.first != 406)) break
+            }
+        }
+        return null
+    }
 
     // =========================================================================
     // TMDB Catalog & Metadata
@@ -92,7 +854,9 @@ class VidSrcFyiProvider : MainAPI() {
         return Regex("^(\\d{4})").find(date)?.groupValues?.getOrNull(1)?.toIntOrNull()
     }
 
-    private suspend fun tmdbGet(path: String): JSONObject? {
+    private fun safeToken(s: String): String = s.replace("|", " ").trim()
+
+    private fun tmdbGet(path: String): JSONObject? {
         val sep = if (path.contains("?")) "&" else "?"
         for (k in tmdbHosts.indices) {
             val hi = (tmdbPrefer + k) % tmdbHosts.size
@@ -100,17 +864,7 @@ class VidSrcFyiProvider : MainAPI() {
 
             for (apiKey in tmdbKeys) {
                 val url = "$host$path${sep}api_key=$apiKey"
-                val res = runCatching {
-                    app.get(
-                        url,
-                        headers = mapOf(
-                            "User-Agent" to ua,
-                            "Accept" to "application/json"
-                        ),
-                        timeout = 10L
-                    ).text
-                }.getOrNull()
-
+                val res = httpSync(url, mapOf("User-Agent" to ua, "Accept" to "application/json"))?.third
                 if (!res.isNullOrBlank()) {
                     val json = runCatching { JSONObject(res) }.getOrNull()
                     if (json != null && !json.has("status_code")) {
@@ -121,18 +875,14 @@ class VidSrcFyiProvider : MainAPI() {
                 }
             }
 
-            val bearerRes = runCatching {
-                app.get(
-                    "$host$path",
-                    headers = mapOf(
-                        "User-Agent" to ua,
-                        "Authorization" to "Bearer $tmdbBearerToken",
-                        "Accept" to "application/json"
-                    ),
-                    timeout = 10L
-                ).text
-            }.getOrNull()
-
+            val bearerRes = httpSync(
+                "$host$path",
+                mapOf(
+                    "User-Agent" to ua,
+                    "Authorization" to "Bearer $tmdbBearerToken",
+                    "Accept" to "application/json"
+                )
+            )?.third
             if (!bearerRes.isNullOrBlank()) {
                 val json = runCatching { JSONObject(bearerRes) }.getOrNull()
                 if (json != null && !json.has("status_code")) {
@@ -184,7 +934,7 @@ class VidSrcFyiProvider : MainAPI() {
 
         val defaultTv = request.data.contains("/tv")
         val results = json.optJSONArray("results") ?: JSONArray()
-        val items = mutableListOf<SearchResponse>()
+        val items = ArrayList<SearchResponse>(results.length())
         for (i in 0 until results.length()) {
             val obj = results.optJSONObject(i) ?: continue
             toSearchResponse(obj, defaultTv)?.let { items.add(it) }
@@ -205,7 +955,7 @@ class VidSrcFyiProvider : MainAPI() {
             ?: return emptyList()
 
         val results = json.optJSONArray("results") ?: JSONArray()
-        val items = mutableListOf<SearchResponse>()
+        val items = ArrayList<SearchResponse>(results.length())
         for (i in 0 until results.length()) {
             val obj = results.optJSONObject(i) ?: continue
             toSearchResponse(obj)?.let { items.add(it) }
@@ -214,29 +964,49 @@ class VidSrcFyiProvider : MainAPI() {
     }
 
     // =========================================================================
-    // Load Details (Movie / TV Series) - Tương thích CloudStream 4.5.2 (No rating/score)
+    // Load Details (Movie / TV Series)
     // =========================================================================
 
-    private data class MediaRef(val type: String, val tmdbId: Int, val season: Int?, val episode: Int?)
+    private data class MediaRef(
+        val type: String,
+        val tmdbId: Int,
+        val season: Int?,
+        val episode: Int?,
+        val imdbId: String? = null,
+        val year: Int? = null,
+        val title: String? = null
+    )
 
     private fun parseRef(input: String): MediaRef? {
-        Regex("""vidsrcfyi:(movie|tv):(\d+)(?::(\d+):(\d+))?""").find(input)?.let { m ->
+        val parts = input.split("|")
+        val base = parts[0]
+        val extraImdb = parts.getOrNull(1)?.trim()?.takeIf { it.startsWith("tt") }
+        val extraYear = parts.getOrNull(2)?.trim()?.toIntOrNull()?.takeIf { it > 1900 }
+        val extraTitle = parts.getOrNull(3)?.trim()?.takeIf { it.isNotBlank() }
+
+        Regex("""vidsrcfyi:(movie|tv):(\d+)(?::(\d+):(\d+))?""").find(base)?.let { m ->
             val id = m.groupValues[2].toIntOrNull() ?: return null
             return MediaRef(
                 type = m.groupValues[1],
                 tmdbId = id,
                 season = m.groupValues[3].toIntOrNull(),
-                episode = m.groupValues[4].toIntOrNull()
+                episode = m.groupValues[4].toIntOrNull(),
+                imdbId = extraImdb,
+                year = extraYear,
+                title = extraTitle
             )
         }
 
-        Regex("""/(?:embed/)?(movie|tv)/(\d+)(?:/(\d+)/(\d+))?""").find(input)?.let { m ->
+        Regex("""/(?:embed/)?(movie|tv)/(\d+)(?:/(\d+)/(\d+))?""").find(base)?.let { m ->
             val id = m.groupValues[2].toIntOrNull() ?: return null
             return MediaRef(
                 type = m.groupValues[1],
                 tmdbId = id,
                 season = m.groupValues[3].toIntOrNull(),
-                episode = m.groupValues[4].toIntOrNull()
+                episode = m.groupValues[4].toIntOrNull(),
+                imdbId = extraImdb,
+                year = extraYear,
+                title = extraTitle
             )
         }
 
@@ -249,7 +1019,8 @@ class VidSrcFyiProvider : MainAPI() {
                     type = if (j.optString("type") == "tv") "tv" else "movie",
                     tmdbId = id,
                     season = j.optInt("s", 0).takeIf { it > 0 },
-                    episode = j.optInt("e", 0).takeIf { it > 0 }
+                    episode = j.optInt("e", 0).takeIf { it > 0 },
+                    imdbId = j.optString("imdb_id").takeIf { it.startsWith("tt") }
                 )
             }.getOrNull()
         }
@@ -270,7 +1041,7 @@ class VidSrcFyiProvider : MainAPI() {
         val plot = json.optString("overview", "")
         val year = parseYear(json.optString(if (isTv) "first_air_date" else "release_date", ""))
 
-        val genres = mutableListOf<String>()
+        val genres = ArrayList<String>()
         val gArr = json.optJSONArray("genres")
         if (gArr != null) {
             for (i in 0 until gArr.length()) {
@@ -286,10 +1057,12 @@ class VidSrcFyiProvider : MainAPI() {
         }
 
         val canonical = "vidsrcfyi:${ref.type}:$tmdbId"
+        val cleanTitle = safeToken(title)
 
         if (!isTv) {
             val runtime = json.optInt("runtime", 0).takeIf { it > 0 }
-            return newMovieLoadResponse(title, canonical, TvType.Movie, canonical) {
+            val movieData = "$canonical|$imdbId|${year ?: 0}|$cleanTitle"
+            return newMovieLoadResponse(title, canonical, TvType.Movie, movieData) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backdrop
                 this.year = year
@@ -305,7 +1078,7 @@ class VidSrcFyiProvider : MainAPI() {
             }
 
             val seasonsJson = json.optJSONArray("seasons") ?: JSONArray()
-            val seasonNums = mutableListOf<Int>()
+            val seasonNums = ArrayList<Int>()
             for (i in 0 until seasonsJson.length()) {
                 val s = seasonsJson.optJSONObject(i) ?: continue
                 val sn = s.optInt("season_number", -1)
@@ -314,19 +1087,25 @@ class VidSrcFyiProvider : MainAPI() {
             }
             seasonNums.sort()
 
-            val episodes = seasonNums.amap { sNum ->
-                val list = mutableListOf<Episode>()
-                runCatching {
-                    val sJson = tmdbGet("/tv/$tmdbId/season/$sNum")
-                    val epArray = sJson?.optJSONArray("episodes") ?: JSONArray()
+            val pool = Executors.newFixedThreadPool(3)
+            val episodes = ArrayList<Episode>()
+            try {
+                val futures = seasonNums.map { sNum ->
+                    sNum to pool.submit(Callable<JSONArray?> {
+                        tmdbGet("/tv/$tmdbId/season/$sNum")?.optJSONArray("episodes")
+                    })
+                }
+                for ((sNum, future) in futures) {
+                    val epArray = runCatching { future.get(15, TimeUnit.SECONDS) }.getOrNull() ?: continue
                     for (ei in 0 until epArray.length()) {
                         val ep = epArray.optJSONObject(ei) ?: continue
                         val epNum = ep.optInt("episode_number", ei + 1)
                         val epName = ep.optString("name", "Episode $epNum")
                         val still = proxyImage(ep.optString("still_path", ""), "w300").ifBlank { null }
                         val epPlot = ep.optString("overview", "")
-                        list.add(
-                            newEpisode("vidsrcfyi:tv:$tmdbId:$sNum:$epNum") {
+                        val epData = "vidsrcfyi:tv:$tmdbId:$sNum:$epNum|$imdbId|${year ?: 0}|$cleanTitle"
+                        episodes.add(
+                            newEpisode(epData) {
                                 this.name = epName
                                 this.season = sNum
                                 this.episode = epNum
@@ -336,8 +1115,9 @@ class VidSrcFyiProvider : MainAPI() {
                         )
                     }
                 }
-                list
-            }.flatten()
+            } finally {
+                pool.shutdownNow()
+            }
 
             return newTvSeriesLoadResponse(title, canonical, TvType.TvSeries, episodes) {
                 this.posterUrl = poster
@@ -351,73 +1131,13 @@ class VidSrcFyiProvider : MainAPI() {
     }
 
     // =========================================================================
-    // OpenSubtitles Helper (UTF-8 Uncompressed)
-    // =========================================================================
-
-    private suspend fun fetchOpenSubtitles(
-        ref: MediaRef,
-        imdbId: String,
-        subtitleCallback: (SubtitleFile) -> Unit
-    ): Int {
-        if (imdbId.isBlank()) return 0
-        val cleanId = imdbId.removePrefix("tt").trimStart('0').ifEmpty { imdbId.removePrefix("tt") }
-        val headers = mapOf(
-            "User-Agent" to "trailers.to-UA",
-            "X-User-Agent" to "trailers.to-UA"
-        )
-
-        val fetched = listOf("vie" to "Vietnamese", "eng" to "English").amap { (langCode, langFallback) ->
-            val out = mutableListOf<Pair<String, String>>()
-            runCatching {
-                val url = if (ref.type == "tv" && ref.season != null && ref.episode != null) {
-                    "https://rest.opensubtitles.org/search/episode-${ref.episode}/imdbid-$cleanId/season-${ref.season}/sublanguageid-$langCode"
-                } else {
-                    "https://rest.opensubtitles.org/search/imdbid-$cleanId/sublanguageid-$langCode"
-                }
-                val res = app.get(url, headers = headers, timeout = 8L).text.trim()
-                if (!res.startsWith("[")) return@runCatching
-                val arr = JSONArray(res)
-
-                // Ưu tiên định dạng srt/vtt trước ass/ssa
-                val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
-                    .sortedBy { obj ->
-                        when (obj.optString("SubFormat", "").lowercase()) {
-                            "srt", "vtt" -> 0
-                            else -> 1
-                        }
-                    }
-
-                for (item in items.take(5)) {
-                    val rawLink = item.optString("SubDownloadLink", "").trim()
-                    if (!rawLink.startsWith("http")) continue
-                    val directLink = rawLink
-                        .replace("/file/", "/subencoding-utf8/file/")
-                        .removeSuffix(".gz")
-                    val langName = item.optString("LanguageName", langFallback).trim()
-                    out.add(langName to directLink)
-                }
-            }
-            out
-        }.flatten()
-
-        val seen = HashSet<String>()
-        var count = 0
-        for ((label, subUrl) in fetched) {
-            if (seen.add(subUrl)) {
-                subtitleCallback.invoke(SubtitleFile(label, subUrl))
-                count++
-            }
-        }
-        return count
-    }
-
-    // =========================================================================
-    // WebView Sniffer (Vượt Turnstile + ChaCha20 WASM trên vidsrc.sh / stellarconductornexus)
+    // Turnstile-Safe WebView Sniffer (Native UA + Responsive DP Box + Hook After DOM)
     // =========================================================================
 
     private data class SniffResult(
         val url: String,
         val reqHeaders: Map<String, String>,
+        val userAgent: String,
         val subs: List<String>
     )
 
@@ -428,6 +1148,17 @@ class VidSrcFyiProvider : MainAPI() {
             val method = at.getMethod("currentApplication")
             method.invoke(null) as? Context
         }.getOrNull()
+    }
+
+    private fun buildCookieFor(url: String, referer: String): String {
+        val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return ""
+        val parts = LinkedHashSet<String>()
+        for (u in listOf(url, referer)) {
+            if (!u.startsWith("http")) continue
+            val c = runCatching { cm.getCookie(u) }.getOrNull().orEmpty()
+            if (c.isNotBlank()) c.split(";").map { it.trim() }.filter { it.isNotEmpty() }.forEach { parts.add(it) }
+        }
+        return parts.joinToString("; ")
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -448,84 +1179,326 @@ class VidSrcFyiProvider : MainAPI() {
                 }
 
                 try {
-                    val w = 1080
-                    val h = 1920
+                    val dm = ctx.resources.displayMetrics
+                    val w = maxOf(640, (420 * dm.density).toInt()).coerceAtMost((dm.widthPixels * 0.92f).toInt())
+                    val h = maxOf(360, (280 * dm.density).toInt()).coerceAtMost((dm.heightPixels * 0.78f).toInt())
+
+                    val origOrientation = act?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    if (act != null && dm.heightPixels > dm.widthPixels) {
+                        runCatching { act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }
+                    }
+
+                    val container = FrameLayout(ctx).apply {
+                        setBackgroundColor(Color.argb(190, 0, 0, 0))
+                        isClickable = true
+                        isFocusable = true
+                    }
+                    val wvBox = FrameLayout(ctx).apply {
+                        setBackgroundColor(Color.BLACK)
+                    }
+                    val topBar = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val statusBanner = TextView(ctx).apply {
+                        text = "VidSrc.fyi · Đang tải trình phát..."
+                        setTextColor(Color.WHITE)
+                        setBackgroundColor(Color.argb(220, 15, 23, 42))
+                        setPadding(18, 10, 18, 10)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    }
+
                     val wv = WebView(ctx)
-                    var finished = false
-                    val capturedSubs = LinkedHashSet<String>()
+                    val nativeWebUa = wv.settings.userAgentString
+                    val finished = AtomicBoolean(false)
+                    val turnstilePassed = AtomicBoolean(false)
+                    var hooksInjected = false
+                    var cfLogged = false
+                    var cfFailRetried = false
+                    var retryCount = 0
+                    var currentPageUrl = pageUrl
+                    val capturedSubs = Collections.synchronizedSet(LinkedHashSet<String>())
+                    val popups = Collections.synchronizedList(ArrayList<WebView>())
                     val pageHost = Regex("""^https?://([^/]+)""").find(pageUrl)?.groupValues?.getOrNull(1) ?: ""
 
+                    var cursorX = w / 2f
+                    var cursorY = h * 0.56f
+                    val tvCursor = TextView(ctx).apply {
+                        text = "➕"
+                        setTextColor(Color.RED)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                        visibility = View.GONE
+                        isClickable = false
+                        isFocusable = false
+                    }
+
+                    fun updateCursorPos() {
+                        cursorX = cursorX.coerceIn(12f, (w - 36).toFloat())
+                        cursorY = cursorY.coerceIn(12f, (h - 36).toFloat())
+                        tvCursor.x = cursorX - 18f
+                        tvCursor.y = cursorY - 18f
+                    }
+
                     fun finish(res: SniffResult?) {
-                        if (finished) return
-                        finished = true
+                        if (!finished.compareAndSet(false, true)) return
                         handler.removeCallbacksAndMessages(null)
-                        try {
+                        runCatching { CookieManager.getInstance().flush() }
+                        synchronized(popups) {
+                            for (p in popups) {
+                                runCatching { p.stopLoading(); p.loadUrl("about:blank"); p.removeAllViews(); p.destroy() }
+                            }
+                            popups.clear()
+                        }
+                        runCatching {
                             wv.stopLoading()
-                            (wv.parent as? ViewGroup)?.removeView(wv)
+                            wv.onPause()
+                            wv.loadUrl("about:blank")
+                            (container.parent as? ViewGroup)?.removeView(container)
+                            wv.removeAllViews()
                             wv.destroy()
-                        } catch (_: Exception) { }
+                        }
+                        if (act != null) {
+                            runCatching { act.requestedOrientation = origOrientation }
+                        }
                         cont.resume(res)
                     }
 
-                    val streamRegex = Regex("""\.m3u8|\.mpd|master\.txt""", RegexOption.IGNORE_CASE)
+                    val reloadBtn = TextView(ctx).apply {
+                        text = "↻ Tải lại"
+                        setTextColor(Color.WHITE)
+                        setBackgroundColor(Color.argb(230, 37, 99, 235))
+                        setPadding(16, 10, 16, 10)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            turnstilePassed.set(false)
+                            hooksInjected = false
+                            wv.settings.blockNetworkImage = false
+                            wv.settings.loadsImagesAutomatically = true
+                            wv.loadUrl(pageUrl, mapOf("Referer" to referer))
+                        }
+                    }
+                    val closeBtn = TextView(ctx).apply {
+                        text = "✕ Đóng"
+                        setTextColor(Color.WHITE)
+                        setBackgroundColor(Color.argb(230, 185, 28, 28))
+                        setPadding(16, 10, 16, 10)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener { finish(null) }
+                    }
+                    topBar.addView(statusBanner)
+                    topBar.addView(reloadBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = 8 })
+                    topBar.addView(closeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = 8 })
+
+                    val streamRegex = Regex("""\.m3u8|\.mpd|\.mp4(?:\?|$)|master\.txt|playlist\.txt""", RegexOption.IGNORE_CASE)
                     val subRegex = Regex("""\.(vtt|srt)(\?|$)""", RegexOption.IGNORE_CASE)
                     val junkRegex = Regex("""\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf)(\?|$)""", RegexOption.IGNORE_CASE)
 
                     CookieManager.getInstance().setAcceptCookie(true)
                     CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
 
+                    fun injectPlayerHooks(view: WebView?) {
+                        if (!turnstilePassed.get() || hooksInjected || finished.get()) return
+                        hooksInjected = true
+                        val hookJs = "(function(){" +
+                            "if(window.__csVidFyiHooked)return;window.__csVidFyiHooked=true;" +
+                            "try{window.open=function(){return {closed:false,focus:function(){},close:function(){},blur:function(){}}};}catch(e){}" +
+                            "var re=/(\\.m3u8|\\.mpd|\\.mp4(\\?|$)|master\\.txt|playlist\\.txt)/i;" +
+                            "var of=window.fetch;if(of){window.fetch=function(u,o){try{var s=(typeof u==='string')?u:(u&&u.url||'');if(re.test(s))console.log('HOOK_VIDEO_URL:'+s);}catch(e){}return of.apply(this,arguments);};}" +
+                            "var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{if(typeof u==='string'&&re.test(u))console.log('HOOK_VIDEO_URL:'+u);}catch(e){}return xo.apply(this,arguments);};" +
+                            "})();"
+                        runCatching { view?.evaluateJavascript(hookJs, null) }
+                    }
+
+                    fun reportCapture(streamUrl: String, reqHdrs: Map<String, String>) {
+                        if (finished.get()) return
+                        val clean = streamUrl.trim()
+                        if (!clean.startsWith("http")) return
+                        if (clean.contains("/embed/iframe_player/")) return
+                        lastSolvedWebUa = nativeWebUa
+                        val hit = SniffResult(clean, reqHdrs, nativeWebUa, synchronized(capturedSubs) { capturedSubs.toList() })
+                        finish(hit)
+                    }
+
                     wv.settings.apply {
                         javaScriptEnabled = true
                         domStorageEnabled = true
                         databaseEnabled = true
+                        useWideViewPort = true
+                        loadWithOverviewMode = true
                         mediaPlaybackRequiresUserGesture = false
-                        javaScriptCanOpenWindowsAutomatically = false
-                        setSupportMultipleWindows(false)
-                        userAgentString = ua
+                        javaScriptCanOpenWindowsAutomatically = true
+                        setSupportMultipleWindows(true)
                         mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        cacheMode = WebSettings.LOAD_DEFAULT
+                        // Tuyệt đối không chặn ảnh/CSS khi Cloudflare Turnstile chưa xác thực xong
+                        blockNetworkImage = false
+                        loadsImagesAutomatically = true
+                    }
+                    wv.setInitialScale(0)
+
+                    wv.setOnKeyListener { _, keyCode, event ->
+                        if (event?.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                        if (keyCode == KeyEvent.KEYCODE_BACK) {
+                            finish(null)
+                            return@setOnKeyListener true
+                        }
+                        if (tvCursor.visibility != View.VISIBLE) return@setOnKeyListener false
+                        val step = 28f
+                        when (keyCode) {
+                            KeyEvent.KEYCODE_DPAD_LEFT -> { cursorX -= step; updateCursorPos(); true }
+                            KeyEvent.KEYCODE_DPAD_RIGHT -> { cursorX += step; updateCursorPos(); true }
+                            KeyEvent.KEYCODE_DPAD_UP -> { cursorY -= step; updateCursorPos(); true }
+                            KeyEvent.KEYCODE_DPAD_DOWN -> { cursorY += step; updateCursorPos(); true }
+                            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                                val now = SystemClock.uptimeMillis()
+                                wv.dispatchTouchEvent(MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, cursorX, cursorY, 0))
+                                wv.dispatchTouchEvent(MotionEvent.obtain(now, now + 60, MotionEvent.ACTION_UP, cursorX, cursorY, 0))
+                                true
+                            }
+                            else -> false
+                        }
                     }
 
                     wv.webChromeClient = object : WebChromeClient() {
-                        override fun onCreateWindow(
-                            view: WebView?,
-                            isDialog: Boolean,
-                            isUserGesture: Boolean,
-                            resultMsg: android.os.Message?
-                        ): Boolean = false
-                    }
+                        override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                            result?.confirm()
+                            return true
+                        }
 
-                    val fakePopup = "try{window.open=function(){return {closed:false,focus:function(){},close:function(){},blur:function(){}}};}catch(e){}"
-                    val clickJs = "(function(){function fire(el){if(!el)return;try{el.click();}catch(e){}}" +
-                        "fire(document.getElementById('bigPlay'));" +
-                        "fire(document.querySelector('.jw-icon-display,.jw-display-icon-container,.jw-bigplay,[aria-label=Play]'));" +
-                        "var v=document.querySelector('video');if(v){v.muted=true;var p=v.play();if(p&&p.catch)p.catch(function(){});}})();"
+                        override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                            result?.cancel()
+                            return true
+                        }
 
-                    var taps = 0
-                    fun tap() {
-                        if (finished) return
-                        taps++
-                        try {
-                            wv.evaluateJavascript(fakePopup + clickJs, null)
-                            val t = SystemClock.uptimeMillis()
-                            val d = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, w / 2f, h / 2f, 0)
-                            val u = MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, w / 2f, h / 2f, 0)
-                            wv.dispatchTouchEvent(d)
-                            wv.dispatchTouchEvent(u)
-                            d.recycle()
-                            u.recycle()
-                        } catch (_: Exception) { }
-                        if (taps < 28) handler.postDelayed({ tap() }, 1500)
+                        override fun onJsPrompt(view: WebView?, url: String?, message: String?, defaultValue: String?, result: JsPromptResult?): Boolean {
+                            result?.cancel()
+                            return true
+                        }
+
+                        override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
+                            if (!turnstilePassed.get() || finished.get() || popups.size >= 2) return false
+                            val popup = WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.blockNetworkImage = true
+                                settings.loadsImagesAutomatically = false
+                                layoutParams = FrameLayout.LayoutParams(320, 240)
+                            }
+                            popups.add(popup)
+                            popup.webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? =
+                                    WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                            }
+                            val transport = resultMsg?.obj as? WebView.WebViewTransport
+                            transport?.webView = popup
+                            resultMsg?.sendToTarget()
+                            handler.postDelayed({
+                                popups.remove(popup)
+                                runCatching { popup.stopLoading(); popup.loadUrl("about:blank"); popup.destroy() }
+                            }, 1500L)
+                            return true
+                        }
+
+                        override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                            val msg = consoleMessage?.message() ?: return true
+                            when {
+                                msg.startsWith("HOOK_VIDEO_URL:") -> {
+                                    val u = msg.removePrefix("HOOK_VIDEO_URL:").trim()
+                                    handler.post { reportCapture(u, mapOf("Referer" to currentPageUrl)) }
+                                }
+                                msg.startsWith("HOOK_SUB_URL:") -> {
+                                    val u = msg.removePrefix("HOOK_SUB_URL:").trim()
+                                    if (u.startsWith("http") && !u.contains("thumbnails.vtt", true)) capturedSubs.add(u)
+                                }
+                                msg == "TURNSTILE_DETECTED" -> {
+                                    handler.post {
+                                        if (turnstilePassed.compareAndSet(true, false)) {
+                                            wv.settings.blockNetworkImage = false
+                                            wv.settings.loadsImagesAutomatically = true
+                                        }
+                                        if (!cfLogged) {
+                                            cfLogged = true
+                                            ClipboardLogger.logAndCopy("WEBVIEW/CF", "Đang hiện Cloudflare Turnstile — chạm ô kiểm hoặc dùng D-pad")
+                                        }
+                                        statusBanner.text = "Cloudflare · Chạm vào ô kiểm hoặc dùng D-pad"
+                                        if (tvCursor.visibility != View.VISIBLE) {
+                                            tvCursor.visibility = View.VISIBLE
+                                            updateCursorPos()
+                                            wv.requestFocus()
+                                        }
+                                    }
+                                }
+                                msg == "TURNSTILE_FAILED" -> {
+                                    handler.post {
+                                        turnstilePassed.set(false)
+                                        hooksInjected = false
+                                        wv.settings.blockNetworkImage = false
+                                        wv.settings.loadsImagesAutomatically = true
+                                        ClipboardLogger.logAndCopy("WEBVIEW/CF_FAIL", "Turnstile báo Failure -> tải lại trang sạch")
+                                        if (!cfFailRetried && !finished.get()) {
+                                            cfFailRetried = true
+                                            statusBanner.text = "Turnstile báo lỗi — đang thử tải lại 1 lần..."
+                                            handler.postDelayed({
+                                                if (!finished.get()) {
+                                                    runCatching { wv.clearCache(false) }
+                                                    wv.loadUrl(pageUrl, mapOf("Referer" to referer))
+                                                }
+                                            }, 2000L)
+                                        }
+                                    }
+                                }
+                                msg == "TURNSTILE_CLEARED" -> {
+                                    handler.post {
+                                        if (turnstilePassed.compareAndSet(false, true)) {
+                                            lastSolvedWebUa = nativeWebUa
+                                            runCatching { CookieManager.getInstance().flush() }
+                                            wv.settings.blockNetworkImage = true
+                                            injectPlayerHooks(wv)
+                                            ClipboardLogger.logAndCopy("WEBVIEW/CF_OK", "Đã vào player VidSrc.fyi! Đang bắt luồng phát...")
+                                        }
+                                        statusBanner.text = "Đã qua Cloudflare — đang dò luồng phát..."
+                                        if (tvCursor.visibility != View.GONE) tvCursor.visibility = View.GONE
+                                    }
+                                }
+                            }
+                            return true
+                        }
                     }
 
                     wv.webViewClient = object : WebViewClient() {
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            if (url != null) currentPageUrl = url
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            if (url != null) currentPageUrl = url
+                            if (url != null && url.contains("challenges.cloudflare.com", true)) return
+                            if (turnstilePassed.get()) injectPlayerHooks(view)
+                        }
+
                         override fun shouldInterceptRequest(
                             view: WebView?,
                             request: WebResourceRequest?
                         ): WebResourceResponse? {
                             val u = request?.url?.toString() ?: return null
 
-                            if (blockedWebViewDomains.any { u.contains(it, ignoreCase = true) }) {
-                                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                            if (u.contains("challenges.cloudflare.com", true) ||
+                                u.contains("/cdn-cgi/", true) ||
+                                u.contains("cloudflareinsights.com", true)
+                            ) {
+                                if (u.contains("challenges.cloudflare.com", true)) {
+                                    handler.post {
+                                        if (tvCursor.visibility != View.VISIBLE && !turnstilePassed.get()) {
+                                            tvCursor.visibility = View.VISIBLE
+                                            updateCursorPos()
+                                            wv.requestFocus()
+                                        }
+                                    }
+                                }
+                                return null
                             }
 
                             if (!junkRegex.containsMatchIn(u) && seenRequests.size < 100) {
@@ -538,8 +1511,17 @@ class VidSrcFyiProvider : MainAPI() {
 
                             if (streamRegex.containsMatchIn(u) && !u.contains("/embed/iframe_player/")) {
                                 val hdrs = request.requestHeaders ?: emptyMap()
-                                val hit = SniffResult(u, hdrs, capturedSubs.toList())
-                                handler.post { finish(hit) }
+                                handler.post { reportCapture(u, hdrs) }
+                                return null
+                            }
+
+                            if (!turnstilePassed.get()) return null
+
+                            if (blockedWebViewDomains.any { u.contains(it, ignoreCase = true) }) {
+                                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                            }
+                            if (junkRegex.containsMatchIn(u) && !u.contains(".m3u8", true)) {
+                                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                             }
                             return null
                         }
@@ -549,6 +1531,7 @@ class VidSrcFyiProvider : MainAPI() {
                             request: WebResourceRequest?
                         ): Boolean {
                             val u = request?.url?.toString() ?: return false
+                            if (blockedWebViewDomains.any { u.contains(it, ignoreCase = true) }) return true
                             val allow = (pageHost.isNotBlank() && u.contains(pageHost)) ||
                                 u.contains("vidsrc.sh") ||
                                 u.contains("vidsrc.fyi") ||
@@ -559,22 +1542,62 @@ class VidSrcFyiProvider : MainAPI() {
                             return !allow
                         }
 
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            handler.postDelayed({ tap() }, 800)
+                        override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                            if (request?.isForMainFrame == true && retryCount < 2) {
+                                retryCount++
+                                handler.postDelayed({
+                                    if (!finished.get()) wv.loadUrl(pageUrl, mapOf("Referer" to referer))
+                                }, 1200L)
+                            }
                         }
                     }
 
-                    wv.measure(
-                        View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
-                        View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY)
-                    )
-                    wv.layout(0, 0, w, h)
-                    wv.translationX = -4000f
-                    try {
-                        act?.addContentView(wv, ViewGroup.LayoutParams(w, h))
-                    } catch (_: Exception) { }
+                    wvBox.addView(wv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    wvBox.addView(tvCursor, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                    container.addView(wvBox, FrameLayout.LayoutParams(w, h, Gravity.CENTER))
+                    container.addView(topBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                        topMargin = 20
+                    })
 
-                    handler.postDelayed({ finish(null) }, 45_000L)
+                    act?.addContentView(container, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    wv.requestFocus()
+
+                    val autoStep = object : Runnable {
+                        override fun run() {
+                            if (finished.get()) return
+                            runCatching {
+                                wv.evaluateJavascript(
+                                    "(function(){" +
+                                    "var u=location.href||'';" +
+                                    "var ready=document.readyState||'';" +
+                                    "var title=(document.title||'');" +
+                                    "var bodyTxt=(document.body&&document.body.innerText)?document.body.innerText.slice(0,1500):'';" +
+                                    "var htmlHead=document.documentElement?document.documentElement.innerHTML.slice(0,4000):'';" +
+                                    "var txt=title+' '+bodyTxt;" +
+                                    "var hasCfFrame=!!document.querySelector('iframe[src*=\"challenges.cloudflare.com\"],#challenge-form,#challenge-stage,.cf-turnstile,[name=\"cf-turnstile-response\"],script[src*=\"challenges.cloudflare.com\"]');" +
+                                    "var hasCfText=/Just a moment|Checking your browser|Verify you are human|that you are not a robot|not a robot|Enable JavaScript and cookies|cf-browser-verification|__cf_chl/i.test(txt+' '+htmlHead);" +
+                                    "if(hasCfFrame||hasCfText){" +
+                                    "  if(/Verification failed|Failure!|thất bại/i.test(txt)){console.log('TURNSTILE_FAILED');}else{console.log('TURNSTILE_DETECTED');}" +
+                                    "  return;" +
+                                    "}" +
+                                    "var hasPlayerDom=!!document.querySelector('#bigPlay,video,.jw-video,.jw-icon-display,.plyr,.vjs-tech,[data-id],[data-hash],iframe:not([src*=\"challenges.cloudflare.com\"])');" +
+                                    "if(u.indexOf('http')!==0||ready!=='complete'||!hasPlayerDom){return;}" +
+                                    "console.log('TURNSTILE_CLEARED');" +
+                                    "function fire(el){if(!el)return;try{el.click();}catch(e){}}" +
+                                    "fire(document.getElementById('bigPlay'));" +
+                                    "fire(document.querySelector('.jw-icon-display,.jw-display-icon-container,.jw-bigplay,[aria-label=Play],.plyr__control--overlaid,.vjs-big-play-button'));" +
+                                    "var trs=document.querySelectorAll('track');for(var i=0;i<trs.length;i++){var ts=trs[i].src||'';if(ts.indexOf('http')===0)console.log('HOOK_SUB_URL:'+ts);}" +
+                                    "var v=document.querySelector('video');if(v){v.muted=true;var src=v.currentSrc||v.src;if(src&&src.indexOf('http')===0)console.log('HOOK_VIDEO_URL:'+src);var p=v.play();if(p&&p.catch)p.catch(function(){});}" +
+                                    "})()",
+                                    null
+                                )
+                            }
+                            handler.postDelayed(this, 1800L)
+                        }
+                    }
+
+                    handler.postDelayed(autoStep, 1800L)
+                    handler.postDelayed({ finish(null) }, 65_000L)
                     wv.loadUrl(pageUrl, mapOf("Referer" to referer))
                 } catch (e: Exception) {
                     ClipboardLogger.logAndCopy("Sniff Exception", e.stackTraceToString().take(800))
@@ -585,7 +1608,7 @@ class VidSrcFyiProvider : MainAPI() {
     }
 
     // =========================================================================
-    // Link Extraction + Pre-Flight Probe
+    // Link Extraction + Bounded Pre-Flight Probe + Multi-Quality M3u8Helper
     // =========================================================================
 
     private fun cleanJsUrl(s: String): String =
@@ -598,28 +1621,62 @@ class VidSrcFyiProvider : MainAPI() {
         return if (u.startsWith("/")) host + u else "$host/$u"
     }
 
-    private suspend fun probeStreamType(
+    private fun probeStreamTypeBounded(
         rawUrl: String,
         headers: Map<String, String>
-    ): Pair<ExtractorLinkType?, Int> {
-        return runCatching {
-            val resp = app.get(rawUrl, headers = headers, timeout = 8L)
-            if (resp.code !in 200..299) {
-                return Pair(null, resp.code)
-            }
-            val snippet = resp.text.take(1500).trimStart()
-            val detected = when {
-                snippet.contains("#EXTM3U") -> ExtractorLinkType.M3U8
-                snippet.contains("<MPD", ignoreCase = true) -> ExtractorLinkType.DASH
-                snippet.startsWith("<!doctype", ignoreCase = true) ||
-                    snippet.startsWith("<html", ignoreCase = true) ||
-                    snippet.startsWith("{") -> null
-                rawUrl.contains(".mpd", ignoreCase = true) -> ExtractorLinkType.DASH
-                rawUrl.contains(".m3u8", ignoreCase = true) -> ExtractorLinkType.M3U8
-                else -> null
-            }
-            Pair(detected, resp.code)
-        }.getOrElse { Pair(null, 0) }
+    ): Triple<ExtractorLinkType?, Int, String> {
+        for (client in httpClients) {
+            val res = runCatching {
+                val rb = Request.Builder().url(rawUrl)
+                headers.forEach { (k, v) -> rb.header(k, v) }
+                client.newCall(rb.build()).execute().use { resp ->
+                    val code = resp.code
+                    val ct = (resp.header("Content-Type") ?: "").lowercase()
+                    if (code !in 200..299) return@use Triple(null, code, "")
+                    val snippet = runCatching { resp.peekBody(32_768).string() }.getOrDefault("")
+                    val trim = snippet.trimStart()
+                    val detected = when {
+                        trim.contains("#EXTM3U") -> ExtractorLinkType.M3U8
+                        trim.contains("<MPD", ignoreCase = true) -> ExtractorLinkType.DASH
+                        ct.contains("video/") || rawUrl.contains(".mp4", ignoreCase = true) -> ExtractorLinkType.VIDEO
+                        trim.startsWith("<!doctype", ignoreCase = true) ||
+                            trim.startsWith("<html", ignoreCase = true) ||
+                            trim.startsWith("{") -> null
+                        rawUrl.contains(".mpd", ignoreCase = true) -> ExtractorLinkType.DASH
+                        rawUrl.contains(".m3u8", ignoreCase = true) -> ExtractorLinkType.M3U8
+                        else -> null
+                    }
+                    Triple(detected, code, snippet)
+                }
+            }.getOrNull()
+            if (res != null && (res.first != null || res.second in 400..499)) return res
+        }
+        return Triple(null, 0, "")
+    }
+
+    private fun emitOrderedSubtitles(
+        sniffedSubs: List<String>,
+        extSubs: List<VidSrcFyiSubtitles.SubCandidate>,
+        subtitleCallback: (SubtitleFile) -> Unit
+    ): Int {
+        val seen = HashSet<String>()
+        var count = 0
+        val sniffVi = sniffedSubs.filter { VidSrcFyiSubtitles.isVietnameseLabel(it) }
+        val sniffOther = sniffedSubs.filter { !VidSrcFyiSubtitles.isVietnameseLabel(it) }
+
+        for (u in sniffVi) {
+            if (seen.add(u)) { subtitleCallback.invoke(SubtitleFile("Tiếng Việt (WebVTT)", u)); count++ }
+        }
+        for (sub in extSubs.filter { it.langCode == "vi" }) {
+            if (seen.add(sub.url)) { subtitleCallback.invoke(SubtitleFile(sub.label, sub.url)); count++ }
+        }
+        for (u in sniffOther) {
+            if (seen.add(u)) { subtitleCallback.invoke(SubtitleFile("WebVTT", u)); count++ }
+        }
+        for (sub in extSubs.filter { it.langCode != "vi" }) {
+            if (seen.add(sub.url)) { subtitleCallback.invoke(SubtitleFile(sub.label, sub.url)); count++ }
+        }
+        return count
     }
 
     override suspend fun loadLinks(
@@ -628,178 +1685,226 @@ class VidSrcFyiProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        ClipboardLogger.reset()
-        ClipboardLogger.logAndCopy("Start", "VidSrc.fyi loadLinks: $data")
+        ClipboardLogger.reset("=== VidSrc.fyi loadLinks: $data ===")
+        val subPool = Executors.newFixedThreadPool(3)
 
-        val ref = parseRef(data) ?: run {
-            ClipboardLogger.logAndCopy("Error", "Dữ liệu không hợp lệ: $data")
-            return false
-        }
-
-        // 1. Lấy IMDB ID nếu chưa có trong cache để tải phụ đề OpenSubtitles
-        var imdbId = imdbCache[ref.tmdbId] ?: ""
-        if (imdbId.isBlank()) {
-            val details = tmdbGet("/${ref.type}/${ref.tmdbId}?append_to_response=external_ids")
-            imdbId = details?.optString("imdb_id", "")?.ifBlank {
-                details.optJSONObject("external_ids")?.optString("imdb_id", "") ?: ""
-            } ?: ""
-            if (imdbId.startsWith("tt")) {
-                imdbCache[ref.tmdbId] = imdbId
+        return try {
+            val ref = parseRef(data) ?: run {
+                ClipboardLogger.logAndCopy("Error", "Dữ liệu không hợp lệ: $data")
+                return false
             }
-        }
-        val osSubCount = fetchOpenSubtitles(ref, imdbId, subtitleCallback)
 
-        // 2. Phân giải chuỗi embed: vidsrc.fyi -> vidsrc.sh -> /vs_src.php -> player
-        val fyiEmbedUrl = if (ref.type == "tv") {
-            val s = ref.season ?: 1
-            val e = ref.episode ?: 1
-            "$mainUrl/embed/tv/${ref.tmdbId}/$s/$e"
-        } else {
-            "$mainUrl/embed/movie/${ref.tmdbId}"
-        }
+            // 1. Lấy IMDb ID + Title + Year nếu chưa có đủ
+            var imdbId = ref.imdbId ?: imdbCache[ref.tmdbId]
+            var metaTitle = ref.title
+            var metaYear = ref.year
+            if (imdbId.isNullOrBlank() || metaTitle.isNullOrBlank()) {
+                val resolved = VidSrcFyiSubtitles.resolveMetaFromTmdb(httpClients, ref.tmdbId.toString(), metaTitle, ref.type == "tv")
+                if (imdbId.isNullOrBlank()) imdbId = resolved.first
+                if (metaTitle.isNullOrBlank()) metaTitle = resolved.second
+                if (metaYear == null) metaYear = resolved.third
+                if (!imdbId.isNullOrBlank()) imdbCache[ref.tmdbId] = imdbId
+            }
 
-        val fallbackShEmbed = if (ref.type == "tv") {
-            val s = ref.season ?: 1
-            val e = ref.episode ?: 1
-            "https://vidsrc.sh/embed/tv/${ref.tmdbId}/$s-$e"
-        } else {
-            "https://vidsrc.sh/embed/movie/${ref.tmdbId}/"
-        }
+            // Chạy tìm phụ đề song song (2 VI + 1 EN OpenSubs & SubDL) ngay đầu loadLinks
+            val subFutures = VidSrcFyiSubtitles.submitAll(
+                subPool, httpClients, imdbId, ref.tmdbId.toString(), metaTitle, metaYear,
+                ref.season, ref.episode, ref.type == "tv"
+            )
 
-        val shEmbedUrl = runCatching {
-            val fyiHtml = app.get(
-                fyiEmbedUrl,
-                headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"),
-                timeout = 10L
-            ).text
-            Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                .find(fyiHtml)?.groupValues?.getOrNull(1)?.let { absUrl(fyiEmbedUrl, cleanJsUrl(it)) }
-        }.getOrNull() ?: fallbackShEmbed
+            // 2. Phân giải đa chuỗi embed: vidsrc.fyi -> vidsrc.sh -> /vs_src.php -> player
+            val fyiEmbedUrl = if (ref.type == "tv") {
+                val s = ref.season ?: 1
+                val e = ref.episode ?: 1
+                "$mainUrl/embed/tv/${ref.tmdbId}/$s/$e"
+            } else {
+                "$mainUrl/embed/movie/${ref.tmdbId}"
+            }
 
-        val shOrigin = Regex("""^(https?://[^/]+)""").find(shEmbedUrl)?.groupValues?.getOrNull(1)
-            ?: "https://vidsrc.sh"
+            val fallbackShEmbed = if (ref.type == "tv") {
+                val s = ref.season ?: 1
+                val e = ref.episode ?: 1
+                "https://vidsrc.sh/embed/tv/${ref.tmdbId}/$s-$e"
+            } else {
+                "https://vidsrc.sh/embed/movie/${ref.tmdbId}/"
+            }
 
-        val srcApi = runCatching {
-            val shHtml = app.get(
-                shEmbedUrl,
-                headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"),
-                timeout = 10L
-            ).text
-            Regex("""data-api=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                .find(shHtml)?.groupValues?.getOrNull(1)?.let { absUrl(shOrigin, cleanJsUrl(it)) }
-        }.getOrNull() ?: if (ref.type == "tv") {
-            val s = ref.season ?: 1
-            val e = ref.episode ?: 1
-            "$shOrigin/vs_src.php?type=tv&id=${ref.tmdbId}&season=$s&episode=$e"
-        } else {
-            "$shOrigin/vs_src.php?type=movie&id=${ref.tmdbId}"
-        }
+            val shEmbeds = LinkedHashSet<String>()
+            runCatching {
+                val fyiHtml = httpSync(fyiEmbedUrl, mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"))?.third.orEmpty()
+                Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                    .findAll(fyiHtml)
+                    .map { absUrl(fyiEmbedUrl, cleanJsUrl(it.groupValues[1])) }
+                    .forEach { shEmbeds.add(it) }
+            }
+            shEmbeds.add(fallbackShEmbed)
 
-        var emittedLinks = 0
-        var sniffSubCount = 0
-        val seenSniffSubs = HashSet<String>()
+            var emittedLinks = 0
+            val sniffedSubs = LinkedHashSet<String>()
+            val seenStreamUrls = HashSet<String>()
 
-        for (attempt in 1..2) {
-            try {
-                val r2 = app.get(
-                    srcApi,
-                    headers = mapOf(
-                        "User-Agent" to ua,
-                        "Accept" to "application/json",
-                        "Referer" to shEmbedUrl,
-                        "Origin" to shOrigin
-                    ),
-                    timeout = 10L
-                )
-                val innerEmbed = Regex(""""src"\s*:\s*"([^"]+)"""")
-                    .find(r2.text)?.groupValues?.getOrNull(1)?.let { cleanJsUrl(it) }
+            for ((idx, shEmbedUrl) in shEmbeds.take(3).withIndex()) {
+                val attempt = idx + 1
+                try {
+                    val shOrigin = Regex("""^(https?://[^/]+)""").find(shEmbedUrl)?.groupValues?.getOrNull(1)
+                        ?: "https://vidsrc.sh"
 
-                if (innerEmbed.isNullOrBlank()) {
-                    ClipboardLogger.logAndCopy("Attempt $attempt", "vs_src HTTP ${r2.code}: ${r2.text.take(180)}")
-                    continue
-                }
+                    val srcApi = runCatching {
+                        val shHtml = httpSync(shEmbedUrl, mapOf("User-Agent" to ua, "Referer" to "$mainUrl/"))?.third.orEmpty()
+                        Regex("""data-api=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                            .find(shHtml)?.groupValues?.getOrNull(1)?.let { absUrl(shOrigin, cleanJsUrl(it)) }
+                    }.getOrNull() ?: if (ref.type == "tv") {
+                        val s = ref.season ?: 1
+                        val e = ref.episode ?: 1
+                        "$shOrigin/vs_src.php?type=tv&id=${ref.tmdbId}&season=$s&episode=$e"
+                    } else {
+                        "$shOrigin/vs_src.php?type=movie&id=${ref.tmdbId}"
+                    }
 
-                val r3 = app.get(
-                    innerEmbed,
-                    headers = mapOf("User-Agent" to ua, "Referer" to "$shOrigin/"),
-                    timeout = 10L
-                )
-                val playerPath = Regex(""""playerUrl"\s*:\s*"([^"]+)"""")
-                    .find(r3.text)?.groupValues?.getOrNull(1)
-                val targetUrl = playerPath?.let { absUrl(innerEmbed, cleanJsUrl(it)) } ?: innerEmbed
-
-                ClipboardLogger.logAndCopy("Attempt $attempt", "WebView sniff: ${targetUrl.take(120)}")
-                val seenReqs = mutableListOf<String>()
-                val sniffed = sniffStream(targetUrl, innerEmbed, seenReqs)
-
-                if (sniffed == null) {
-                    ClipboardLogger.logAndCopy(
-                        "Attempt $attempt Miss",
-                        "Không bắt được luồng (${seenReqs.size} reqs)"
+                    val r2 = httpSync(
+                        srcApi,
+                        mapOf(
+                            "User-Agent" to ua,
+                            "Accept" to "application/json",
+                            "Referer" to shEmbedUrl,
+                            "Origin" to shOrigin
+                        )
                     )
-                    continue
-                }
-
-                for (subUrl in sniffed.subs) {
-                    if (seenSniffSubs.add(subUrl)) {
-                        subtitleCallback.invoke(SubtitleFile("WebVTT", subUrl))
-                        sniffSubCount++
+                    val innerEmbed = r2?.third?.let { body ->
+                        Regex(""""src"\s*:\s*"([^"]+)"""").find(body)?.groupValues?.getOrNull(1)?.let { cleanJsUrl(it) }
                     }
-                }
 
-                val origin = Regex("""^(https?://[^/]+)""").find(innerEmbed)?.groupValues?.getOrNull(1)
-                    ?: "https://stellarconductornexus.com"
-                val cookie = runCatching { CookieManager.getInstance().getCookie(sniffed.url) ?: "" }.getOrDefault("")
-                val playHeaders = sniffed.reqHeaders.toMutableMap().apply {
-                    put("User-Agent", ua)
-                    put("Referer", "$origin/")
-                    put("Origin", origin)
-                    if (cookie.isNotEmpty()) put("Cookie", cookie)
-                }
-
-                // Pre-flight probe xác nhận luồng sống (tránh lỗi 2004 trên 4.5.2)
-                val (detectedType, probeCode) = probeStreamType(sniffed.url, playHeaders)
-                if (detectedType == null) {
-                    ClipboardLogger.logAndCopy("Attempt $attempt Dead", "HTTP $probeCode -> ${sniffed.url.take(120)}")
-                    continue
-                }
-
-                val finalUrl = when (detectedType) {
-                    ExtractorLinkType.M3U8 ->
-                        if (sniffed.url.contains(".m3u8", ignoreCase = true)) sniffed.url
-                        else "${sniffed.url}#file.m3u8"
-                    ExtractorLinkType.DASH ->
-                        if (sniffed.url.contains(".mpd", ignoreCase = true)) sniffed.url
-                        else "${sniffed.url}#file.mpd"
-                    else -> sniffed.url
-                }
-
-                val formatLabel = if (detectedType == ExtractorLinkType.DASH) "DASH" else "HLS"
-                callback.invoke(
-                    newExtractorLink(
-                        source = this.name,
-                        name = "VidSrc.fyi ($formatLabel)",
-                        url = finalUrl,
-                        type = detectedType
-                    ) {
-                        this.referer = "$origin/"
-                        this.quality = Qualities.P1080.value
-                        this.headers = playHeaders
+                    if (innerEmbed.isNullOrBlank()) {
+                        ClipboardLogger.logAndCopy("Attempt $attempt", "vs_src HTTP ${r2?.first ?: 0}")
+                        continue
                     }
-                )
-                emittedLinks++
-                ClipboardLogger.logAndCopy("Live", "HTTP $probeCode ($formatLabel) -> ${finalUrl.take(120)}")
-                break
-            } catch (e: Exception) {
-                if (e is java.util.concurrent.CancellationException) throw e
-                ClipboardLogger.logAndCopy("Attempt $attempt Err", "${e.message}")
+
+                    val savedCookie = buildCookieFor(innerEmbed, "$shOrigin/")
+                    val probeUa = lastSolvedWebUa ?: ua
+                    val innerHdrs = mutableMapOf("User-Agent" to probeUa, "Referer" to "$shOrigin/").apply {
+                        if (savedCookie.isNotEmpty()) put("Cookie", savedCookie)
+                    }
+                    val r3Body = httpSync(innerEmbed, innerHdrs)?.third.orEmpty()
+                    val playerPath = Regex(""""playerUrl"\s*:\s*"([^"]+)"""").find(r3Body)?.groupValues?.getOrNull(1)
+                    val targetUrl = playerPath?.let { absUrl(innerEmbed, cleanJsUrl(it)) } ?: innerEmbed
+
+                    // Kiểm tra nhanh bằng HTTP trước khi mở WebView (tiết kiệm RAM trên TV 1GB nếu cookie còn hiệu lực)
+                    var capturedUrl: String? = null
+                    var capturedHdrs: Map<String, String> = emptyMap()
+                    var capturedUa = probeUa
+
+                    val directBody = if (targetUrl != innerEmbed) {
+                        httpSync(targetUrl, mapOf("User-Agent" to probeUa, "Referer" to innerEmbed, "Cookie" to buildCookieFor(targetUrl, innerEmbed)))?.third.orEmpty()
+                    } else r3Body
+
+                    val directMatch = Regex("""(https?://[^"'\s<>]+?(?:\.m3u8|\.mpd)(?:[^"'\s<>]*)?)""", RegexOption.IGNORE_CASE)
+                        .find(directBody)?.groupValues?.getOrNull(1)
+                        ?.let { cleanJsUrl(it) }
+                    if (!directMatch.isNullOrBlank() && !directMatch.contains("/embed/iframe_player/")) {
+                        ClipboardLogger.logAndCopy("HTTP/Direct", "Bắt thẳng luồng không cần WebView -> ${directMatch.take(100)}")
+                        capturedUrl = directMatch
+                    } else {
+                        ClipboardLogger.logAndCopy("Attempt $attempt", "WebView sniff: ${targetUrl.take(120)}")
+                        val seenReqs = mutableListOf<String>()
+                        val sniffed = sniffStream(targetUrl, innerEmbed, seenReqs)
+                        if (sniffed == null) {
+                            ClipboardLogger.logAndCopy("Attempt $attempt Miss", "Không bắt được luồng (${seenReqs.size} reqs)")
+                            continue
+                        }
+                        sniffedSubs.addAll(sniffed.subs)
+                        capturedUrl = sniffed.url
+                        capturedHdrs = sniffed.reqHeaders
+                        capturedUa = sniffed.userAgent
+                    }
+
+                    val streamUrl = capturedUrl ?: continue
+                    val origin = Regex("""^(https?://[^/]+)""").find(innerEmbed)?.groupValues?.getOrNull(1)
+                        ?: "https://stellarconductornexus.com"
+                    val cookie = buildCookieFor(streamUrl, "$origin/")
+                    val playHeaders = capturedHdrs.toMutableMap().apply {
+                        put("User-Agent", capturedUa)
+                        put("Referer", "$origin/")
+                        put("Origin", origin)
+                        if (cookie.isNotEmpty()) put("Cookie", cookie)
+                    }
+
+                    val (detectedType, probeCode, snippet) = probeStreamTypeBounded(streamUrl, playHeaders)
+                    if (detectedType == null) {
+                        ClipboardLogger.logAndCopy("Attempt $attempt Dead", "HTTP $probeCode -> ${streamUrl.take(120)}")
+                        continue
+                    }
+
+                    val finalUrl = when (detectedType) {
+                        ExtractorLinkType.M3U8 ->
+                            if (streamUrl.contains(".m3u8", ignoreCase = true)) streamUrl else "${streamUrl}#file.m3u8"
+                        ExtractorLinkType.DASH ->
+                            if (streamUrl.contains(".mpd", ignoreCase = true)) streamUrl else "${streamUrl}#file.mpd"
+                        else -> streamUrl
+                    }
+
+                    if (!seenStreamUrls.add(finalUrl)) continue
+
+                    val isMuxedHls = detectedType == ExtractorLinkType.M3U8 &&
+                        !snippet.contains("#EXT-X-MEDIA:TYPE=AUDIO", ignoreCase = true) &&
+                        snippet.contains("#EXT-X-STREAM-INF", ignoreCase = true)
+
+                    if (isMuxedHls) {
+                        val variants = runCatching {
+                            M3u8Helper.generateM3u8(
+                                source = this.name,
+                                streamUrl = finalUrl,
+                                referer = "$origin/",
+                                headers = playHeaders
+                            )
+                        }.getOrDefault(emptyList())
+                        if (variants.isNotEmpty()) {
+                            for (v in variants.take(5)) {
+                                callback.invoke(v)
+                                emittedLinks++
+                            }
+                            ClipboardLogger.logAndCopy("Live", "HTTP $probeCode (HLS ${variants.size} chất lượng) -> ${finalUrl.take(100)}")
+                            break
+                        }
+                    }
+
+                    val formatLabel = when (detectedType) {
+                        ExtractorLinkType.DASH -> "DASH"
+                        ExtractorLinkType.M3U8 -> if (snippet.contains("#EXT-X-MEDIA:TYPE=AUDIO", true)) "HLS Multi-Audio" else "HLS"
+                        else -> "MP4"
+                    }
+                    callback.invoke(
+                        newExtractorLink(
+                            source = this.name,
+                            name = "VidSrc.fyi ($formatLabel)",
+                            url = finalUrl,
+                            type = detectedType
+                        ) {
+                            this.referer = "$origin/"
+                            this.quality = Qualities.P1080.value
+                            this.headers = playHeaders
+                        }
+                    )
+                    emittedLinks++
+                    ClipboardLogger.logAndCopy("Live", "HTTP $probeCode ($formatLabel) -> ${finalUrl.take(100)}")
+                    break
+                } catch (e: Exception) {
+                    if (e is java.util.concurrent.CancellationException) throw e
+                    ClipboardLogger.logAndCopy("Attempt $attempt Err", "${e.message}")
+                }
             }
-        }
 
-        ClipboardLogger.logAndCopy(
-            if (emittedLinks > 0) "Done" else "Failed",
-            "Đã nạp $emittedLinks luồng phát & ${osSubCount + sniffSubCount} phụ đề."
-        )
-        return emittedLinks > 0
+            // 3. Gom toàn bộ phụ đề đã giải nén & đẩy VI trước -> EN sau
+            val extSubs = VidSrcFyiSubtitles.collectAndSort(subFutures)
+            val totalSubs = emitOrderedSubtitles(sniffedSubs.toList(), extSubs, subtitleCallback)
+
+            ClipboardLogger.logAndCopy(
+                if (emittedLinks > 0) "Done" else "Failed",
+                "Đã nạp $emittedLinks luồng phát & $totalSubs phụ đề (OpenSubs/SubDL 2 VI + 1 EN)."
+            )
+            emittedLinks > 0
+        } finally {
+            subPool.shutdownNow()
+            ClipboardLogger.flushNow()
+        }
     }
 }
