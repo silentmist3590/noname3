@@ -1063,6 +1063,7 @@ class SuperembedProvider : MainAPI() {
 
     private val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private val fallbackUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
+    @Volatile private var lastSolvedWebUa: String? = null
     private val imdbCache = ConcurrentHashMap<Int, String>()
 
     private val httpClients: List<OkHttpClient> by lazy {
@@ -1397,12 +1398,13 @@ class SuperembedProvider : MainAPI() {
         cookie: String,
         webSubs: MutableList<Pair<String, String>>,
         streamsOut: MutableList<SniffCapture>,
-        hostersOut: MutableList<HosterCapture>
+        hostersOut: MutableList<HosterCapture>,
+        effUa: String = ua
     ) {
         val clean = html.replace("\\/", "/")
         val origin = Regex("""^https?://[^/]+""").find(pageUrl)?.value ?: "https://streamingnow.mov"
         val hdr = LinkedHashMap<String, String>().apply {
-            put("User-Agent", ua)
+            put("User-Agent", effUa)
             put("Referer", pageUrl)
             put("Origin", origin)
             if (cookie.isNotBlank()) put("Cookie", cookie)
@@ -1445,9 +1447,10 @@ class SuperembedProvider : MainAPI() {
 
         for (ep in endpoints.take(3)) {
             val ck = buildCookieFor(ep, "https://streamingnow.mov/")
+            val activeUa = if (ck.isNotBlank()) (lastSolvedWebUa ?: ua) else ua
             val hdrs = LinkedHashMap<String, String>().apply {
-                put("User-Agent", ua)
-                put("Referer", "https://superembed.stream/")
+                put("User-Agent", activeUa)
+                put("Referer", "https://getsuperembed.link/")
                 if (ck.isNotBlank()) put("Cookie", ck)
             }
             val res = httpSync(ep, hdrs) ?: continue
@@ -1457,7 +1460,7 @@ class SuperembedProvider : MainAPI() {
                 ClipboardLogger.stage("HTTP/CF", "$finalUrl yêu cầu Turnstile -> chuyển WebView nhẹ")
                 continue
             }
-            parseSuperembedPageHtml(finalUrl, body, ck, webSubs, streams, hosters)
+            parseSuperembedPageHtml(finalUrl, body, ck, webSubs, streams, hosters, activeUa)
 
             // Nếu streamingnow.mov trả danh sách server data-hash / data-id / playvideo -> dò song song tối đa 6 server
             val serverUrls = LinkedHashSet<String>()
@@ -1504,10 +1507,9 @@ class SuperembedProvider : MainAPI() {
 
     /**
      * WebView Sniffer 640x360 chuyên dụng cho server của Superembed (getsuperembed.link -> streamingnow.mov):
-     * - KHÔNG xóa cookie/storage của Cloudflare (giữ cf_clearance dùng lại cho lần sau qua CookieManager.flush()).
-     * - Hiện con trỏ đỏ D-pad ➕ khi Cloudflare Turnstile xuất hiện để người dùng TV click 1 chạm nếu cần, tự ẩn khi vào player.
-     * - Tự động xoay vòng từng server trong ul.sources-list (không phân biệt hoa/thường), bỏ qua .ts segment.
-     * - Bắt cả stream trực tiếp (.m3u8/.mp4/master.txt) lẫn iframe hoster (VOE/StreamWish/Filemoon/MixDrop/StreamTape/VidHide) rồi hủy WebView ngay để phát CloudStream kèm phụ đề.
+     * - GIỮ NGUYÊN User-Agent gốc của Android WebView (không giả mạo Windows NT để tránh lệch Sec-CH-UA / navigator.platform khiến Turnstile báo Failure).
+     * - KHÔNG hook window.fetch / XHR hay chặn CSS/PNG/SVG trước khi vượt Turnstile (tránh lỗi COEP require-corp & anti-tamper của Cloudflare).
+     * - Hiện con trỏ đỏ D-pad ➕ & thông báo rõ khi Turnstile xuất hiện; hỗ trợ phím Back để hủy, tự lưu cf_clearance & WebUA dùng lại.
      */
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun sniffSuperembedWebView(
@@ -1518,20 +1520,32 @@ class SuperembedProvider : MainAPI() {
         handler.post {
             val ctx: Context? = CommonActivity.activity
             if (ctx == null) {
+                ClipboardLogger.stage("WEBVIEW/ERR", "CommonActivity.activity == null")
                 cont.resume(SniffResult(emptyList(), emptyList()))
                 return@post
             }
 
             try {
+                ClipboardLogger.stage("WEBVIEW/START", "Mở WebView 640x360 xác thực Superembed: ${pageUrl.take(120)}")
                 val finished = AtomicBoolean(false)
+                val turnstilePassed = AtomicBoolean(false)
                 val w = 640
                 val h = 360
                 val container = FrameLayout(ctx).apply {
-                    setBackgroundColor(Color.TRANSPARENT)
+                    setBackgroundColor(Color.argb(150, 0, 0, 0))
+                    isClickable = true
+                    isFocusable = false
                 }
                 val wv = WebView(ctx).apply {
                     isFocusable = true
                     isFocusableInTouchMode = true
+                }
+                val statusBanner = TextView(ctx).apply {
+                    text = "Superembed · Đang tải & xác thực Cloudflare (nhấn Back để hủy)"
+                    setTextColor(Color.WHITE)
+                    setBackgroundColor(Color.argb(210, 15, 23, 42))
+                    setPadding(24, 12, 24, 12)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 }
                 val tvCursor = TextView(ctx).apply {
                     text = "➕"
@@ -1539,12 +1553,14 @@ class SuperembedProvider : MainAPI() {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
                     visibility = View.GONE
                 }
-                var cursorX = w / 2f
-                var cursorY = h / 2f
+                var cursorX = w * 0.30f
+                var cursorY = h * 0.45f
                 val popups = Collections.synchronizedList(ArrayList<WebView>())
                 val originalOrientation = ctx.resources.configuration.orientation
                 var currentPageUrl = pageUrl
                 var retryCount = 0
+                var cfFailRetried = false
+                var cfLogged = false
                 var hosterCloseScheduled = false
                 val capturedStreams = Collections.synchronizedList(ArrayList<SniffCapture>())
                 val capturedHosters = Collections.synchronizedList(ArrayList<HosterCapture>())
@@ -1553,9 +1569,52 @@ class SuperembedProvider : MainAPI() {
                 cm.setAcceptCookie(true)
                 runCatching { cm.setAcceptThirdPartyCookies(wv, true) }
 
+                // Giữ User-Agent nguyên bản của Android WebView để Sec-CH-UA / navigator.platform khớp 100% với Turnstile
+                val nativeWebUa = wv.settings.userAgentString?.takeIf { it.isNotBlank() } ?: ua
+
                 fun updateCursorPos() {
                     tvCursor.x = cursorX.coerceIn(16f, (w - 40).toFloat())
                     tvCursor.y = cursorY.coerceIn(16f, (h - 40).toFloat())
+                }
+
+                fun injectPlayerHooks(targetView: WebView?) {
+                    val jsHook = """
+                        (function() {
+                            try {
+                                if (window.__csHooked) return;
+                                window.__csHooked = true;
+                                var streamRe = /\.(m3u8|mp4|mpd)(\?|$)|master\.txt|playlist\.txt|\/hls\//i;
+                                var subRe = /\.(vtt|srt|ass)(\?|$)/i;
+                                function emitUrl(u) {
+                                    if (!u || typeof u !== 'string' || u.indexOf('http') !== 0) return;
+                                    if (streamRe.test(u) && !/\.(ts|m4s|aac|key)(\?|$)/i.test(u)) console.log("HOOK_VIDEO_URL:" + u);
+                                    else if (subRe.test(u)) console.log("HOOK_SUB_URL:" + u);
+                                }
+                                var origFetch = window.fetch;
+                                if (origFetch) {
+                                    window.fetch = function(input) {
+                                        try { emitUrl((typeof input === 'string') ? input : (input && input.url)); } catch(e) {}
+                                        return origFetch.apply(this, arguments);
+                                    };
+                                }
+                                var origOpen = XMLHttpRequest.prototype.open;
+                                XMLHttpRequest.prototype.open = function(m, u) {
+                                    try { emitUrl(u); } catch(e) {}
+                                    return origOpen.apply(this, arguments);
+                                };
+                                try {
+                                    var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+                                    if (desc && desc.set) {
+                                        Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+                                            set: function(val) { emitUrl(val); return desc.set.call(this, val); },
+                                            get: desc.get
+                                        });
+                                    }
+                                } catch(e) {}
+                            } catch(e) {}
+                        })();
+                    """.trimIndent()
+                    runCatching { targetView?.evaluateJavascript(jsHook, null) }
                 }
 
                 fun cleanup() {
@@ -1588,6 +1647,7 @@ class SuperembedProvider : MainAPI() {
                     }
                     val outStreams = synchronized(capturedStreams) { capturedStreams.distinctBy { it.url } }
                     val outHosters = synchronized(capturedHosters) { capturedHosters.distinctBy { it.url } }
+                    ClipboardLogger.stage("WEBVIEW/END", "Đóng WebView | streams=${outStreams.size} hosters=${outHosters.size}")
                     cont.resume(SniffResult(outStreams, outHosters))
                 }
 
@@ -1601,10 +1661,11 @@ class SuperembedProvider : MainAPI() {
                     val frameRef = requestHeaders["Referer"] ?: requestHeaders["referer"] ?: "$streamHostOrigin/"
                     val frameOrigin = Regex("^https?://[^/]+").find(frameRef)?.value ?: streamHostOrigin
                     val mergedCookie = buildCookieFor(clean, frameRef)
+                    lastSolvedWebUa = nativeWebUa
 
                     val hdrMap = LinkedHashMap<String, String>()
                     requestHeaders.forEach { (k, v) -> hdrMap[k] = v }
-                    hdrMap["User-Agent"] = wv.settings.userAgentString?.takeIf { it.isNotBlank() } ?: ua
+                    hdrMap["User-Agent"] = nativeWebUa
                     hdrMap["Referer"] = frameRef
                     hdrMap["Origin"] = frameOrigin
                     if (mergedCookie.isNotEmpty()) hdrMap["Cookie"] = mergedCookie
@@ -1640,6 +1701,7 @@ class SuperembedProvider : MainAPI() {
                         } else false
                     }
                     if (added) {
+                        lastSolvedWebUa = nativeWebUa
                         ClipboardLogger.stage("Sniff/HOSTER", "Bắt được embed $hostLabel -> giao loadExtractor: ${clean.take(100)}")
                         if (!hosterCloseScheduled) {
                             hosterCloseScheduled = true
@@ -1655,18 +1717,24 @@ class SuperembedProvider : MainAPI() {
                 wv.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
+                    databaseEnabled = true
                     mediaPlaybackRequiresUserGesture = false
                     javaScriptCanOpenWindowsAutomatically = true
                     setSupportMultipleWindows(true)
                     mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     cacheMode = WebSettings.LOAD_DEFAULT
-                    blockNetworkImage = true
-                    loadsImagesAutomatically = false
-                    userAgentString = ua
+                    // Cho phép ảnh/CSS tải trong bước Turnstile để tránh Cloudflare báo Failure; sẽ bật blockNetworkImage = true sau khi vào player
+                    blockNetworkImage = false
+                    loadsImagesAutomatically = true
                 }
 
                 wv.setOnKeyListener { _, keyCode, event ->
-                    if (tvCursor.visibility != View.VISIBLE || event?.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                    if (event?.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                    if (keyCode == KeyEvent.KEYCODE_BACK) {
+                        cleanup()
+                        return@setOnKeyListener true
+                    }
+                    if (tvCursor.visibility != View.VISIBLE) return@setOnKeyListener false
                     val step = 28f
                     when (keyCode) {
                         KeyEvent.KEYCODE_DPAD_LEFT -> { cursorX -= step; updateCursorPos(); true }
@@ -1734,6 +1802,11 @@ class SuperembedProvider : MainAPI() {
                             }
                             msg == "TURNSTILE_DETECTED" -> {
                                 handler.post {
+                                    if (!cfLogged) {
+                                        cfLogged = true
+                                        ClipboardLogger.stage("WEBVIEW/CF", "Đang hiện thử thách Cloudflare Turnstile — chờ tự vượt hoặc chạm ô xác minh")
+                                    }
+                                    statusBanner.text = "Cloudflare · Tự xác minh hoặc dùng D-pad/chạm vào ô kiểm"
                                     if (tvCursor.visibility != View.VISIBLE) {
                                         tvCursor.visibility = View.VISIBLE
                                         updateCursorPos()
@@ -1741,8 +1814,28 @@ class SuperembedProvider : MainAPI() {
                                     }
                                 }
                             }
+                            msg == "TURNSTILE_FAILED" -> {
+                                handler.post {
+                                    ClipboardLogger.stage("WEBVIEW/CF_FAIL", "Turnstile báo Failure -> tải lại sạch 1 lần với Referer Superembed")
+                                    if (!cfFailRetried && !finished.get()) {
+                                        cfFailRetried = true
+                                        statusBanner.text = "Turnstile báo lỗi — đang thử tải lại 1 lần..."
+                                        handler.postDelayed({
+                                            if (!finished.get()) wv.loadUrl(pageUrl, mapOf("Referer" to "https://getsuperembed.link/"))
+                                        }, 2000L)
+                                    }
+                                }
+                            }
                             msg == "TURNSTILE_CLEARED" -> {
                                 handler.post {
+                                    if (turnstilePassed.compareAndSet(false, true)) {
+                                        lastSolvedWebUa = nativeWebUa
+                                        runCatching { CookieManager.getInstance().flush() }
+                                        wv.settings.blockNetworkImage = true
+                                        injectPlayerHooks(wv)
+                                        ClipboardLogger.stage("WEBVIEW/CF_OK", "Đã vượt Cloudflare Turnstile! Đang bắt stream/hoster từ player...")
+                                    }
+                                    statusBanner.text = "Đã qua Cloudflare — đang dò link phát Superembed..."
                                     if (tvCursor.visibility != View.GONE) tvCursor.visibility = View.GONE
                                 }
                             }
@@ -1754,63 +1847,31 @@ class SuperembedProvider : MainAPI() {
                 wv.webViewClient = object : WebViewClient() {
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         if (url != null) currentPageUrl = url
-                        val jsHook = """
-                            (function() {
-                                try {
-                                    if (!window.__csHooked) {
-                                        window.__csHooked = true;
-                                        var streamRe = /\.(m3u8|mp4|mpd)(\?|$)|master\.txt|playlist\.txt|\/hls\//i;
-                                        var subRe = /\.(vtt|srt|ass)(\?|$)/i;
-                                        function emitUrl(u) {
-                                            if (!u || typeof u !== 'string' || u.indexOf('http') !== 0) return;
-                                            if (streamRe.test(u) && !/\.(ts|m4s|aac|key)(\?|$)/i.test(u)) console.log("HOOK_VIDEO_URL:" + u);
-                                            else if (subRe.test(u)) console.log("HOOK_SUB_URL:" + u);
-                                        }
-                                        var origFetch = window.fetch;
-                                        if (origFetch) {
-                                            window.fetch = function(input) {
-                                                try { emitUrl((typeof input === 'string') ? input : (input && input.url)); } catch(e) {}
-                                                return origFetch.apply(this, arguments);
-                                            };
-                                        }
-                                        var origOpen = XMLHttpRequest.prototype.open;
-                                        XMLHttpRequest.prototype.open = function(m, u) {
-                                            try { emitUrl(u); } catch(e) {}
-                                            return origOpen.apply(this, arguments);
-                                        };
-                                        try {
-                                            var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
-                                            if (desc && desc.set) {
-                                                Object.defineProperty(HTMLMediaElement.prototype, 'src', {
-                                                    set: function(val) { emitUrl(val); return desc.set.call(this, val); },
-                                                    get: desc.get
-                                                });
-                                            }
-                                        } catch(e) {}
-                                    }
-                                } catch(e) {}
-                            })();
-                        """.trimIndent()
-                        view?.evaluateJavascript(jsHook, null)
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        if (url != null) currentPageUrl = url
+                        if (url != null && url.contains("challenges.cloudflare.com", true)) return
+                        if (turnstilePassed.get()) injectPlayerHooks(view)
                     }
 
                     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                         val u = request?.url?.toString() ?: return null
-                        if (AD_DOMAINS.any { u.contains(it, ignoreCase = true) }) {
-                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-                        }
-                        if (u.contains("challenges.cloudflare.com", true)) {
-                            handler.post {
-                                if (tvCursor.visibility != View.VISIBLE) {
-                                    tvCursor.visibility = View.VISIBLE
-                                    updateCursorPos()
-                                    wv.requestFocus()
+                        // Không bao giờ can thiệp/chặn tài nguyên của Cloudflare hoặc trang đang giải Turnstile (tránh lỗi COEP require-corp)
+                        if (u.contains("challenges.cloudflare.com", true) ||
+                            u.contains("/cdn-cgi/", true) ||
+                            u.contains("cloudflareinsights.com", true)
+                        ) {
+                            if (u.contains("challenges.cloudflare.com", true)) {
+                                handler.post {
+                                    if (tvCursor.visibility != View.VISIBLE && !turnstilePassed.get()) {
+                                        tvCursor.visibility = View.VISIBLE
+                                        updateCursorPos()
+                                        wv.requestFocus()
+                                    }
                                 }
                             }
                             return null
-                        }
-                        if (JUNK_ASSET_REGEX.containsMatchIn(u) && !u.contains(".m3u8", true)) {
-                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                         }
                         if (Regex("""\.(vtt|srt|ass)(\?|$)""", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
                             synchronized(webSubs) { webSubs.add("Superembed WebSub" to u) }
@@ -1819,8 +1880,18 @@ class SuperembedProvider : MainAPI() {
                         val reqHdrs = request?.requestHeaders ?: emptyMap()
                         if (isRealStreamUrl(u) && !u.contains("/embed/iframe_player/")) {
                             handler.post { captureStream(u, reqHdrs) }
-                        } else if (HOSTER_URL_REGEX.containsMatchIn(u)) {
+                            return null
+                        }
+                        if (HOSTER_URL_REGEX.containsMatchIn(u)) {
                             handler.post { captureHoster(u, reqHdrs) }
+                            return null
+                        }
+                        if (!turnstilePassed.get()) return null
+                        if (AD_DOMAINS.any { u.contains(it, ignoreCase = true) }) {
+                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                        }
+                        if (JUNK_ASSET_REGEX.containsMatchIn(u) && !u.contains(".m3u8", true)) {
+                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                         }
                         return null
                     }
@@ -1836,18 +1907,22 @@ class SuperembedProvider : MainAPI() {
                             val desc = error?.description?.toString().orEmpty()
                             if (desc.contains("QUIC", true) || error?.errorCode == -1 || error?.errorCode == -6) {
                                 retryCount++
-                                handler.postDelayed({ if (!finished.get()) wv.loadUrl(pageUrl) }, 1200L)
+                                handler.postDelayed({ if (!finished.get()) wv.loadUrl(pageUrl, mapOf("Referer" to "https://getsuperembed.link/")) }, 1200L)
                             }
                         }
                     }
                 }
 
                 container.addView(wv, FrameLayout.LayoutParams(w, h, Gravity.CENTER))
+                container.addView(statusBanner, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                    topMargin = 28
+                })
                 container.addView(tvCursor, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                 CommonActivity.activity?.addContentView(
                     container,
                     ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                 )
+                wv.requestFocus()
 
                 val brokenCsv = BROKEN_SERVERS.joinToString(",") { it.lowercase() }
                 val autoStep = object : Runnable {
@@ -1856,9 +1931,14 @@ class SuperembedProvider : MainAPI() {
                         runCatching {
                             wv.evaluateJavascript(
                                 "(function(){" +
-                                "var t=(document.body&&document.body.innerText)||'';" +
-                                "var h=document.documentElement?document.documentElement.innerHTML:'';" +
-                                "if(/Just a moment|challenges\\.cloudflare\\.com|cf-turnstile/i.test(t+h)){console.log('TURNSTILE_DETECTED');return;}" +
+                                "var title=(document.title||'');" +
+                                "var bodyTxt=(document.body&&document.body.innerText)?document.body.innerText.slice(0,1200):'';" +
+                                "var txt=title+' '+bodyTxt;" +
+                                "var hasCfFrame=!!document.querySelector('iframe[src*=\"challenges.cloudflare.com\"],#challenge-form,.cf-turnstile');" +
+                                "if(/Just a moment|Checking your browser|Verify you are human/i.test(txt)||hasCfFrame){" +
+                                "  if(/Verification failed|Failure!|thất bại/i.test(txt)){console.log('TURNSTILE_FAILED');}else{console.log('TURNSTILE_DETECTED');}" +
+                                "  return;" +
+                                "}" +
                                 "console.log('TURNSTILE_CLEARED');" +
                                 "function fire(el){if(!el)return;try{el.click();}catch(e){}}" +
                                 "if(!window.__triedServers)window.__triedServers={};" +
@@ -1900,8 +1980,9 @@ class SuperembedProvider : MainAPI() {
                 }
                 handler.postDelayed(autoStep, 1800L)
                 handler.postDelayed({ cleanup() }, 90_000L)
-                wv.loadUrl(pageUrl)
-            } catch (_: Throwable) {
+                wv.loadUrl(pageUrl, mapOf("Referer" to "https://getsuperembed.link/"))
+            } catch (e: Throwable) {
+                ClipboardLogger.error("WEBVIEW", "Init WebView failed", e)
                 cont.resume(SniffResult(emptyList(), emptyList()))
             }
         }
