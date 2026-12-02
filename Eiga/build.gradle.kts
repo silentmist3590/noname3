@@ -8,7 +8,7 @@ cloudstream {
     language = "en"
     description = "Pinku Eiga (pinkueiga.net) + phu de OpenSubtitles / SubDL"
     authors = listOf("silentmist3590")
-    version = 2
+    version = 3
     status = 1
     tvTypes = listOf("NSFW", "TvSeries")
 }
