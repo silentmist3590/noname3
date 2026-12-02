@@ -16,6 +16,7 @@ include(":TubiTV")
 include(":Koddo")
 include(":Emv")
 include(":Rophim")
+include(":Eiga")
 
 pluginManagement {
     repositories {
