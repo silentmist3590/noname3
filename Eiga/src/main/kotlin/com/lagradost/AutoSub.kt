@@ -47,6 +47,8 @@ object AutoSub {
     private val running = ConcurrentHashMap.newKeySet<String>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    @Volatile var appContext: Context? = null
+
     fun enabled() = !GROQ_API_KEY.startsWith("YOUR_")
 
     private fun dir(ctx: Context, key: String) = File(ctx.filesDir, "eiga_subs/$key").apply { mkdirs() }
@@ -70,6 +72,7 @@ object AutoSub {
     fun start(ctx: Context, key: String, title: String, playlistUrl: String, headers: Map<String, String>) {
         if (!enabled()) { ClipboardLogger.log("AutoSub", "chua co GROQ_API_KEY"); return }
         if (!running.add(key)) { ClipboardLogger.log("AutoSub", "$key dang chay"); return }
+        ClipboardLogger.log("AutoSub", "bat dau $key")
         scope.launch {
             try {
                 File(dir(ctx, key), "started").writeText("1")
@@ -89,6 +92,7 @@ object AutoSub {
     private suspend fun run(ctx: Context, key: String, title: String, playlistUrl: String, headers: Map<String, String>) {
         val d = dir(ctx, key)
         if (File(d, "done").exists()) return
+        ClipboardLogger.log("AutoSub", "playlist: ${playlistUrl.take(80)}")
         val segs = loadSegments(playlistUrl, headers)
         if (segs.isEmpty()) { ClipboardLogger.log("AutoSub", "playlist rong"); return }
         // chia chunk theo thoi luong
@@ -108,11 +112,11 @@ object AutoSub {
             val tsv = File(d, "c$ci.tsv")
             if (!tsv.exists()) {
                 val audio = downloadAudio(chunk, headers)
-                if (audio == null) { ClipboardLogger.log("AutoSub", "chunk $ci: khong tach duoc audio"); return }
+                if (audio == null) { ClipboardLogger.log("AutoSub", "chunk $ci: khong tach duoc audio"); ClipboardLogger.copy(false); return }
                 val wav = decodeToWav16k(audio.first, audio.second, d)
-                if (wav == null) { ClipboardLogger.log("AutoSub", "chunk $ci: giai ma audio loi"); return }
+                if (wav == null) { ClipboardLogger.log("AutoSub", "chunk $ci: giai ma audio loi"); ClipboardLogger.copy(false); return }
                 val tr = transcribe(wav)
-                if (tr == null) { ClipboardLogger.log("AutoSub", "chunk $ci: Whisper loi"); return }
+                if (tr == null) { ClipboardLogger.log("AutoSub", "chunk $ci: Whisper loi"); ClipboardLogger.copy(false); return }
                 val sb = StringBuilder("#lang\t${tr.first}\n")
                 for (l in tr.second) {
                     sb.append(l.start + starts[ci]).append('\t').append(l.end + starts[ci]).append('\t')
@@ -120,6 +124,7 @@ object AutoSub {
                 }
                 tsv.writeText(sb.toString())
                 ClipboardLogger.log("AutoSub", "chunk $ci: ${tr.second.size} cau (${tr.first})")
+                ClipboardLogger.copy(false)
             }
             val (lang, lines) = readTsv(tsv)
             for ((code, name) in TARGETS) {
