@@ -186,6 +186,9 @@ class EigaProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         var found = false
+        var firstUrl: String? = null
+        var onlineSubs = 0
+        val subCb: (SubtitleFile) -> Unit = { s -> onlineSubs++; subtitleCallback(s) }
         try {
             val d = parseJson<LinkData>(data)
             val ref = "$mainUrl/"
@@ -197,6 +200,7 @@ class EigaProvider : MainAPI() {
                     ClipboardLogger.log("Links", "ep=$id src=${s.sources?.size} backup=${!s.backup.isNullOrBlank()}")
                     s.sources.orEmpty().mapNotNull { it.file }.forEach { f ->
                         val u = if (Regex("""\.(m3u8)(\?|$)""").containsMatchIn(f)) f else f.trimEnd('/') + "/index.m3u8"
+                        if (firstUrl == null) firstUrl = u
                         callback(newExtractorLink(name, "$name Server ${i + 1}", u, ExtractorLinkType.M3U8) {
                             referer = ref
                             quality = Qualities.Unknown.value
@@ -206,7 +210,7 @@ class EigaProvider : MainAPI() {
                     }
                     (s.subs.orEmpty() + s.tracks.orEmpty()).forEach { t ->
                         val u = abs(t.file ?: t.url) ?: return@forEach
-                        subtitleCallback(SubtitleFile(t.label ?: t.lang ?: "Site", u))
+                        subCb(SubtitleFile(t.label ?: t.lang ?: "Site", u))
                     }
                     val b = s.backup
                     if (!b.isNullOrBlank()) {
@@ -236,9 +240,28 @@ class EigaProvider : MainAPI() {
             withTimeoutOrNull(8000L) {
                 SubtitleFetcher.fetch(
                     SubtitleFetcher.Query(d.imdb, d.tmdb, d.title, d.year, d.season, d.episode, d.series),
-                    subtitleCallback
+                    subCb
                 )
             }
+
+            // Phu de AI da tao (luu san) + tu tao neu chua co phu de nao
+            try {
+                val ctx = com.lagradost.cloudstream3.CommonActivity.activity?.applicationContext
+                val fu = firstUrl
+                if (ctx != null && fu != null) {
+                    val key = (d.slug + if (d.series) "_s${d.season}e${d.episode}" else "")
+                        .replace(Regex("[^A-Za-z0-9_-]"), "_")
+                    AutoSub.cached(ctx, key).forEach { (code, label, bytes) ->
+                        val u = LocalSubServer.publish("${key}_$code.srt", bytes)
+                        subtitleCallback(SubtitleFile(label, u))
+                    }
+                    if (!AutoSub.isDone(ctx, key) &&
+                        (AutoSub.ALWAYS_GENERATE || AutoSub.wasStarted(ctx, key) || onlineSubs == 0)
+                    ) {
+                        AutoSub.start(ctx, key, d.title, fu, mapOf("User-Agent" to ua, "Referer" to ref))
+                    }
+                }
+            } catch (t: Throwable) { ClipboardLogger.log("AutoSub", "khoi dong loi: $t") }
         } catch (t: Throwable) {
             ClipboardLogger.log("Links", "loi: $t")
         }
