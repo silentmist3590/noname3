@@ -8,9 +8,9 @@ cloudstream {
     language = "en"
     description = "Pinku Eiga (pinkueiga.net) + phu de OpenSubtitles / SubDL"
     authors = listOf("silentmist3590")
-    version = 5
+    version = 6
     status = 1
-    tvTypes = listOf("NSFW", "TvSeries")
+    tvTypes = listOf("Movie", "TvSeries")
 }
 
 android {
