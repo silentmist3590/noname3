@@ -246,8 +246,9 @@ class EigaProvider : MainAPI() {
 
             // Phu de AI da tao (luu san) + tu tao neu chua co phu de nao
             try {
-                val ctx = com.lagradost.cloudstream3.CommonActivity.activity?.applicationContext
+                val ctx = AutoSub.appContext ?: com.lagradost.cloudstream3.CommonActivity.activity?.applicationContext
                 val fu = firstUrl
+                ClipboardLogger.log("AutoSub", "ctx=${ctx != null} url=${fu != null} onlineSubs=$onlineSubs groq=${AutoSub.enabled()}")
                 if (ctx != null && fu != null) {
                     val key = (d.slug + if (d.series) "_s${d.season}e${d.episode}" else "")
                         .replace(Regex("[^A-Za-z0-9_-]"), "_")
