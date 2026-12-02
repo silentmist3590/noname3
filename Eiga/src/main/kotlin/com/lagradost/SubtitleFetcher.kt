@@ -16,8 +16,8 @@ import java.util.zip.ZipInputStream
  * Dien API key vao 2 hang so duoi day; de nguyen "YOUR_..." thi nguon do bi bo qua.
  */
 object SubtitleFetcher {
-    const val OPENSUBTITLES_API_KEY = "YOUR_OPENSUBTITLES_API_KEY"
-    const val SUBDL_API_KEY = "YOUR_SUBDL_API_KEY"
+    const val OPENSUBTITLES_API_KEY = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6"
+    const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
     private const val OS_UA = "Eiga v1"
     // ma ngon ngu OpenSubtitles / SubDL
     private const val LANGS = "en,vi,ja,zh-CN,ko"
