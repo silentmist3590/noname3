@@ -24,7 +24,7 @@ object ClipboardLogger {
     @Synchronized
     fun clear() { buf.setLength(0) }
 
-    fun copy() {
+    fun copy(toast: Boolean = true) {
         if (!DEBUG) return
         try {
             val text = synchronized(this) { buf.toString() }
@@ -33,7 +33,7 @@ object ClipboardLogger {
                 try {
                     val cm = act.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("Eiga log", text))
-                    Toast.makeText(act, "Eiga: da copy log", Toast.LENGTH_SHORT).show()
+                    if (toast) Toast.makeText(act, "Eiga: da copy log", Toast.LENGTH_SHORT).show()
                 } catch (_: Throwable) {}
             }
         } catch (_: Throwable) {}
