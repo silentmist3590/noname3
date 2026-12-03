@@ -183,14 +183,16 @@ private object VidSrcFyiLocalProxy {
 
     private const val MAX_STREAM_IN_MEMORY = 8 * 1024 * 1024L
     private const val PLAYLIST_CACHE_TTL_MS = 15_000L
+    private const val VOD_PLAYLIST_CACHE_TTL_MS = 300_000L
     private val headerCounter = AtomicInteger(0)
     private val headerStore = object : LinkedHashMap<String, Map<String, String>>(24, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, String>>?): Boolean =
             size > 32
     }
-    private val playlistCache = object : LinkedHashMap<String, Triple<Long, String, ByteArray>>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Triple<Long, String, ByteArray>>?): Boolean =
-            size > 12
+    private data class CachedPlaylist(val ts: Long, val ttlMs: Long, val finalUrl: String, val bytes: ByteArray)
+    private val playlistCache = object : LinkedHashMap<String, CachedPlaylist>(36, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedPlaylist>?): Boolean =
+            size > 28
     }
     private val loggedErrKeys = Collections.synchronizedSet(LinkedHashSet<String>())
 
@@ -198,10 +200,24 @@ private object VidSrcFyiLocalProxy {
         loggedErrKeys.clear()
     }
 
+    fun seedPlaylist(requestUrl: String, finalUrl: String, bytes: ByteArray) {
+        if (bytes.isEmpty() || bytes.size > 524_288) return
+        val txt = stripBomAndLeading(String(bytes, Charsets.UTF_8))
+        if (!txt.startsWith("#EXTM3U")) return
+        val isStaticOrVod = txt.contains("#EXT-X-STREAM-INF", true) || txt.contains("#EXT-X-ENDLIST", true)
+        val ttl = if (isStaticOrVod) VOD_PLAYLIST_CACHE_TTL_MS else PLAYLIST_CACHE_TTL_MS
+        val entry = CachedPlaylist(System.currentTimeMillis(), ttl, finalUrl, bytes)
+        synchronized(playlistCache) {
+            playlistCache[requestUrl] = entry
+            if (finalUrl.isNotBlank() && finalUrl != requestUrl) {
+                playlistCache[finalUrl] = entry
+            }
+        }
+    }
+
     private fun logProxyFail(tag: String, code: Int, url: String) {
-        val host = Regex("""^https?://([^/]+)""").find(url)?.groupValues?.getOrNull(1) ?: "unknown"
-        val key = "$tag:$code:$host"
-        if (loggedErrKeys.size < 8 && loggedErrKeys.add(key)) {
+        val key = "$tag:$code:${url.take(96)}"
+        if (loggedErrKeys.size < 10 && loggedErrKeys.add(key)) {
             ClipboardLogger.logAndCopy("PROXY/ERR", "$tag HTTP $code -> ${url.take(120)}")
             ClipboardLogger.flushNow()
         }
@@ -277,6 +293,7 @@ private object VidSrcFyiLocalProxy {
         val lines = text.removePrefix("\uFEFF").replace("\r\n", "\n").lines()
         val out = ArrayList<String>(lines.size)
         var nextIsPlaylist = false
+        var nextIsSegment = false
         for (l in lines) {
             if (l.isBlank()) {
                 out.add(l)
@@ -291,11 +308,18 @@ private object VidSrcFyiLocalProxy {
                     "URI=\"" + wrap(target, pl, ref, hk, raw = isRawBin) + "\""
                 }
                 out.add(rewrittenLine)
-                nextIsPlaylist = l.startsWith("#EXT-X-STREAM-INF", true)
+                if (l.startsWith("#EXT-X-STREAM-INF", true)) {
+                    nextIsPlaylist = true
+                    nextIsSegment = false
+                } else if (l.startsWith("#EXTINF", true)) {
+                    nextIsSegment = true
+                    nextIsPlaylist = false
+                }
             } else {
                 val target = abs(base, l.trim())
-                val pl = nextIsPlaylist || isPlaylistUrl(target)
+                val pl = if (nextIsSegment) target.contains(".m3u8", true) else (nextIsPlaylist || isPlaylistUrl(target))
                 nextIsPlaylist = false
+                nextIsSegment = false
                 out.add(wrap(target, pl, ref, hk))
             }
         }
@@ -430,9 +454,9 @@ private object VidSrcFyiLocalProxy {
             val isLikelyPlaylist = raw.startsWith("/p.m3u8")
             if (isLikelyPlaylist) {
                 val cached = synchronized(playlistCache) { playlistCache[target] }
-                if (cached != null && System.currentTimeMillis() - cached.first < PLAYLIST_CACHE_TTL_MS) {
-                    val txt = String(cached.third, Charsets.UTF_8)
-                    val body = rewrite(txt, cached.second, ref, hk).toByteArray(Charsets.UTF_8)
+                if (cached != null && System.currentTimeMillis() - cached.ts < cached.ttlMs) {
+                    val txt = String(cached.bytes, Charsets.UTF_8)
+                    val body = rewrite(txt, cached.finalUrl, ref, hk).toByteArray(Charsets.UTF_8)
                     out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     if (method != "HEAD") out.write(body)
                     out.flush()
@@ -500,16 +524,10 @@ private object VidSrcFyiLocalProxy {
             }
             val textHead = stripBomAndLeading(String(bytes, 0, minOf(bytes.size, 96), Charsets.UTF_8))
             val isM3u8Payload = !isRawBin && textHead.startsWith("#EXTM3U")
-            if (isLikelyPlaylist || isM3u8Payload) {
+            if (isM3u8Payload) {
                 val txt = String(bytes, Charsets.UTF_8)
-                val body = if (stripBomAndLeading(txt).startsWith("#EXTM3U")) {
-                    if (bytes.size <= 524_288) {
-                        synchronized(playlistCache) {
-                            playlistCache[target] = Triple(System.currentTimeMillis(), rFinalUrl, bytes)
-                        }
-                    }
-                    rewrite(txt, rFinalUrl, ref, hk).toByteArray(Charsets.UTF_8)
-                } else bytes
+                seedPlaylist(target, rFinalUrl, bytes)
+                val body = rewrite(txt, rFinalUrl, ref, hk).toByteArray(Charsets.UTF_8)
                 out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 if (method != "HEAD") out.write(body)
                 out.flush()
@@ -2082,10 +2100,31 @@ class VidSrcFyiProvider : MainAPI() {
         else -> Qualities.Unknown.value
     }
 
+    private data class ProbeInfo(
+        val type: ExtractorLinkType?,
+        val code: Int,
+        val finalUrl: String,
+        val snippet: String,
+        val rawBytes: ByteArray
+    )
+
+    private fun readBoundedPrefix(stream: InputStream, limit: Int): ByteArray {
+        val buf = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        var total = 0
+        while (total < limit) {
+            val n = stream.read(buf, 0, minOf(buf.size, limit - total))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
     private fun probeStreamTypeBounded(
         rawUrl: String,
         headers: Map<String, String>
-    ): Triple<ExtractorLinkType?, Int, String> {
+    ): ProbeInfo {
         for (client in httpClients) {
             val res = runCatching {
                 val rb = Request.Builder().url(rawUrl)
@@ -2098,9 +2137,15 @@ class VidSrcFyiProvider : MainAPI() {
                 client.newCall(rb.build()).execute().use { resp ->
                     val code = resp.code
                     val ct = (resp.header("Content-Type") ?: "").lowercase()
-                    if (code !in 200..299) return@use Triple(null, code, "")
-                    val snippet = runCatching { resp.peekBody(32_768).string() }.getOrDefault("")
-                    val trim = snippet.trimStart()
+                    val fUrl = resp.request.url.toString()
+                    if (code !in 200..299) return@use ProbeInfo(null, code, fUrl, "", ByteArray(0))
+                    val rawBytes = if (ct.contains("video/") || rawUrl.contains(".mp4", ignoreCase = true)) {
+                        runCatching { resp.peekBody(32_768).bytes() }.getOrDefault(ByteArray(0))
+                    } else {
+                        resp.body?.byteStream()?.use { readBoundedPrefix(it, 262_144) } ?: ByteArray(0)
+                    }
+                    val snippet = String(rawBytes, 0, minOf(rawBytes.size, 65_536), Charsets.UTF_8)
+                    val trim = snippet.removePrefix("\uFEFF").trimStart()
                     val detected = when {
                         trim.contains("#EXTM3U") -> ExtractorLinkType.M3U8
                         trim.contains("<MPD", ignoreCase = true) -> ExtractorLinkType.DASH
@@ -2112,12 +2157,12 @@ class VidSrcFyiProvider : MainAPI() {
                         rawUrl.contains(".m3u8", ignoreCase = true) -> ExtractorLinkType.M3U8
                         else -> null
                     }
-                    Triple(detected, code, snippet)
+                    ProbeInfo(detected, code, fUrl, snippet, rawBytes)
                 }
             }.getOrNull()
-            if (res != null && (res.first != null || res.second in 400..499)) return res
+            if (res != null && (res.type != null || res.code in 400..499)) return res
         }
-        return Triple(null, 0, "")
+        return ProbeInfo(null, 0, rawUrl, "", ByteArray(0))
     }
 
     private fun emitOrderedSubtitles(
@@ -2310,7 +2355,10 @@ class VidSrcFyiProvider : MainAPI() {
                     playHeaders["Origin"] = capOrig
                     if (cookie.isNotEmpty()) playHeaders["Cookie"] = cookie
 
-                    val (detectedType, probeCode, snippet) = probeStreamTypeBounded(streamUrl, playHeaders)
+                    val probe = probeStreamTypeBounded(streamUrl, playHeaders)
+                    val detectedType = probe.type
+                    val probeCode = probe.code
+                    val snippet = probe.snippet
                     if (detectedType == null) {
                         ClipboardLogger.logAndCopy("Attempt $attempt Dead", "HTTP $probeCode -> ${streamUrl.take(120)}")
                         continue
@@ -2324,6 +2372,9 @@ class VidSrcFyiProvider : MainAPI() {
                     VidSrcFyiLocalProxy.desktopUa = ua
                     VidSrcFyiLocalProxy.defaultReferer = capRef
                     VidSrcFyiLocalProxy.clearRuntimeLogs()
+                    if (detectedType == ExtractorLinkType.M3U8 && probe.rawBytes.isNotEmpty()) {
+                        VidSrcFyiLocalProxy.seedPlaylist(streamUrl, probe.finalUrl, probe.rawBytes)
+                    }
                     val proxyOk = runCatching {
                         httpSync("http://127.0.0.1:${VidSrcFyiLocalProxy.port()}/ping")?.third?.trim() == "ok"
                     }.getOrDefault(false)
@@ -2354,12 +2405,36 @@ class VidSrcFyiProvider : MainAPI() {
                             var variantCount = 0
                             if (!hasAudio && snippet.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
                                 val lines = snippet.lines()
+                                val variantTargets = ArrayList<Pair<Int?, String>>(4)
                                 for (i in lines.indices) {
-                                    if (variantCount >= 4) break
+                                    if (variantTargets.size >= 4) break
                                     if (!lines[i].startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) continue
                                     val uri = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.trim() ?: continue
                                     val height = Regex("""RESOLUTION=\d+x(\d+)""").find(lines[i])?.groupValues?.get(1)?.toIntOrNull()
-                                    val proxiedVariant = VidSrcFyiLocalProxy.wrap(absUrl(streamUrl, uri), true, capRef, hk)
+                                    val varUrl = absUrl(probe.finalUrl, uri)
+                                    variantTargets.add(height to varUrl)
+                                }
+                                // Nạp sẵn variant playlist vào cache 127.0.0.1 phòng trường hợp token ngắn hạn hoặc chỉ dùng 1 lần
+                                if (variantTargets.isNotEmpty()) {
+                                    val warmPool = Executors.newFixedThreadPool(minOf(3, variantTargets.size))
+                                    try {
+                                        val warmFuts = variantTargets.map { (_, vUrl) ->
+                                            warmPool.submit(Callable {
+                                                runCatching {
+                                                    val vp = probeStreamTypeBounded(vUrl, playHeaders)
+                                                    if (vp.type == ExtractorLinkType.M3U8 && vp.rawBytes.isNotEmpty()) {
+                                                        VidSrcFyiLocalProxy.seedPlaylist(vUrl, vp.finalUrl, vp.rawBytes)
+                                                    }
+                                                }
+                                            })
+                                        }
+                                        warmFuts.forEach { runCatching { it.get(4, TimeUnit.SECONDS) } }
+                                    } finally {
+                                        warmPool.shutdownNow()
+                                    }
+                                }
+                                for ((height, varUrl) in variantTargets) {
+                                    val proxiedVariant = VidSrcFyiLocalProxy.wrap(varUrl, true, capRef, hk)
                                     callback.invoke(
                                         newExtractorLink(
                                             source = this.name,
