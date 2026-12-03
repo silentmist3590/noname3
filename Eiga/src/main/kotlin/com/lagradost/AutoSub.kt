@@ -35,7 +35,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object AutoSub {
     /** Dan Groq API key vao day (dung dua key len repo cong khai, Groq se tu thu hoi). */
-    const val GROQ_API_KEY = "YOUR_GROQ_API_KEY"
+    const val GROQ_API_KEY = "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"
     /** true = luon tao phu de AI, ke ca khi OpenSubtitles/SubDL da co. */
     const val ALWAYS_GENERATE = false
 
