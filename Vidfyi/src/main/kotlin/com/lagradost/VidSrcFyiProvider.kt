@@ -41,13 +41,17 @@ import okhttp3.Protocol
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.io.InputStreamReader
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.nio.ByteBuffer
@@ -159,6 +163,305 @@ private object VidSrcFyiDns {
             if (addrs.isNotEmpty()) return addrs
         }
         return emptyList()
+    }
+}
+
+/**
+ * Proxy HTTP nội bộ 127.0.0.1 cho ExoPlayer VidSrc.fyi (FixedThreadPool(4), cache header tối đa 32 mục):
+ * - Chuyển mọi request HTTPS từ ExoPlayer Android 7 (dễ lỗi 2001 TLS/DNS & 2004 thiếu header) qua OkHttp + VidSrcFyiDns (IPv4 + DoH 1.1.1.1) + TLS Android 7.
+ * - Tự phát hiện payload #EXTM3U động kể cả URL không có đuôi .m3u8 (ví dụ saffronandsky.space/pl/...) và viết lại mọi link variant/audio/key/segment về 127.0.0.1.
+ * - Hỗ trợ RANGE 206 streaming cho MP4 lớn & tự tước byte ảnh giả (.png/.jpg/.css) trước gói MPEG-TS 0x47 (giữ nguyên #EXT-X-KEY / #EXT-X-MAP / fMP4).
+ */
+private object VidSrcFyiLocalProxy {
+    @Volatile private var server: ServerSocket? = null
+    @Volatile private var pool: ExecutorService? = null
+    @Volatile var clients: List<OkHttpClient> = emptyList()
+    @Volatile var ua: String = ""
+    @Volatile var defaultReferer: String = "https://stellarconductornexus.com/"
+
+    private const val MAX_STREAM_IN_MEMORY = 8 * 1024 * 1024L
+    private val headerCounter = AtomicInteger(0)
+    private val headerStore = object : LinkedHashMap<String, Map<String, String>>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, String>>?): Boolean =
+            size > 32
+    }
+
+    fun port(): Int = synchronized(this) {
+        server?.let { if (!it.isClosed) return it.localPort }
+        val s = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+        val exec = Executors.newFixedThreadPool(4) { r ->
+            Thread(r, "VidSrcFyi-LocalProxy").apply { isDaemon = true }
+        }
+        server = s
+        pool = exec
+        Thread {
+            while (!s.isClosed) {
+                try {
+                    val c = s.accept()
+                    exec.execute { handle(c) }
+                } catch (_: Throwable) {
+                }
+            }
+        }.apply {
+            name = "VidSrcFyi-ProxyAccept"
+            isDaemon = true
+            start()
+        }
+        s.localPort
+    }
+
+    fun registerHeaders(headers: Map<String, String>): String {
+        val key = "h${headerCounter.incrementAndGet()}"
+        synchronized(headerStore) {
+            headerStore[key] = headers.toMap()
+        }
+        return key
+    }
+
+    private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+
+    private fun isPlaylistUrl(u: String): Boolean =
+        u.contains(".m3u8", true) ||
+            u.contains("master.txt", true) ||
+            u.contains("playlist.txt", true) ||
+            u.contains("chunklist", true) ||
+            u.contains("/pl/", true)
+
+    fun wrap(
+        url: String,
+        playlist: Boolean = isPlaylistUrl(url),
+        ref: String = defaultReferer,
+        hk: String = "",
+        raw: Boolean = false
+    ): String {
+        val hkPart = if (hk.isNotBlank()) "&hk=${enc(hk)}" else ""
+        val rawPart = if (raw) "&raw=1" else ""
+        return "http://127.0.0.1:${port()}/" + (if (playlist) "p.m3u8" else "seg") + "?u=" + enc(url) + "&r=" + enc(ref) + hkPart + rawPart
+    }
+
+    private fun abs(base: String, u: String): String =
+        try { URI(base).resolve(u.replace("\\/", "/")).toString() } catch (_: Throwable) { u }
+
+    private fun rewrite(text: String, base: String, ref: String, hk: String): String {
+        val lines = text.replace("\r\n", "\n").lines()
+        val out = ArrayList<String>(lines.size)
+        var nextIsPlaylist = false
+        for (l in lines) {
+            if (l.isBlank()) {
+                out.add(l)
+                continue
+            }
+            if (l.startsWith("#")) {
+                val isMediaPl = l.startsWith("#EXT-X-MEDIA", true) || l.startsWith("#EXT-X-I-FRAME-STREAM-INF", true)
+                val isRawBin = l.startsWith("#EXT-X-KEY", true) || l.startsWith("#EXT-X-MAP", true)
+                val rewrittenLine = Regex("URI=\"([^\"]+)\"").replace(l) { m ->
+                    val target = abs(base, m.groupValues[1])
+                    val pl = if (isRawBin) false else (isMediaPl || isPlaylistUrl(target))
+                    "URI=\"" + wrap(target, pl, ref, hk, raw = isRawBin) + "\""
+                }
+                out.add(rewrittenLine)
+                nextIsPlaylist = l.startsWith("#EXT-X-STREAM-INF", true)
+            } else {
+                val target = abs(base, l.trim())
+                val pl = nextIsPlaylist || isPlaylistUrl(target)
+                nextIsPlaylist = false
+                out.add(wrap(target, pl, ref, hk))
+            }
+        }
+        return out.joinToString("\n")
+    }
+
+    private fun params(raw: String): Map<String, String> =
+        raw.substringAfter('?', "").split('&').filter { it.contains('=') }.associate {
+            it.substringBefore('=') to runCatching { URLDecoder.decode(it.substringAfter('='), "UTF-8") }.getOrDefault("")
+        }
+
+    private fun isMp4Box(b: ByteArray): Boolean {
+        if (b.size < 8) return false
+        val box = String(b, 4, 4, Charsets.ISO_8859_1)
+        return box == "ftyp" || box == "moof" || box == "styp" || box == "sidx" || box == "free"
+    }
+
+    /** Tước header ảnh giả (.png/.jpg/.css) trước đồng bộ MPEG-TS 0x47 (lặp mỗi 188 byte). */
+    private fun tsOffset(b: ByteArray): Int {
+        if (b.size < 188 || isMp4Box(b)) return -1
+        if (b[0] == 0x47.toByte() && (b.size % 188 == 0 || (b.size > 188 && b[188] == 0x47.toByte()))) return 0
+        if (b.size < 377) return -1
+        val lim = minOf(b.size - 376, 8192)
+        for (i in 0 until lim) {
+            if (b[i] == 0x47.toByte() && b[i + 188] == 0x47.toByte() && b[i + 376] == 0x47.toByte()) return i
+        }
+        return -1
+    }
+
+    private fun buildSanitizedHeaders(stored: Map<String, String>?, ref: String, rangeHeader: String?): Map<String, String> {
+        val reqHeaders = LinkedHashMap<String, String>()
+        reqHeaders["User-Agent"] = ua
+        reqHeaders["Referer"] = ref
+        stored?.forEach { (k, v) ->
+            if (v.isBlank()) return@forEach
+            val low = k.lowercase()
+            if (low == "accept-encoding" || low == "host" || low == "connection" ||
+                low == "content-length" || low == "range" || low == "if-modified-since" || low == "if-none-match"
+            ) return@forEach
+            reqHeaders[k] = v
+        }
+        if (!rangeHeader.isNullOrBlank()) {
+            reqHeaders["Range"] = rangeHeader
+        }
+        return reqHeaders
+    }
+
+    private fun executeUpstream(url: String, headers: Map<String, String>, method: String = "GET"): okhttp3.Response? {
+        val activeClients = clients.ifEmpty { listOf(app.baseClient) }
+        var lastResp: okhttp3.Response? = null
+        val headerSets = ArrayList<Map<String, String>>(2).apply {
+            add(headers)
+            if (headers.keys.any { it.equals("Origin", true) || it.equals("Cookie", true) }) {
+                val minimal = LinkedHashMap<String, String>()
+                headers.forEach { (k, v) ->
+                    if (!k.equals("Origin", true) && !k.equals("Cookie", true) && !k.startsWith("sec-", true)) {
+                        minimal[k] = v
+                    }
+                }
+                add(minimal)
+            }
+        }
+        for (hdrSet in headerSets) {
+            for (client in activeClients) {
+                lastResp?.close()
+                lastResp = null
+                val resp = runCatching {
+                    val rb = Request.Builder().url(url)
+                    if (method == "HEAD") rb.head() else rb.get()
+                    hdrSet.forEach { (k, v) -> if (v.isNotBlank()) rb.header(k, v) }
+                    client.newCall(rb.build()).execute()
+                }.getOrNull()
+                if (resp != null) {
+                    if (resp.code in 200..399) return resp
+                    lastResp = resp
+                    if (resp.code != 403 && resp.code != 406) break
+                }
+            }
+            if (lastResp != null && lastResp.code !in listOf(403, 406)) break
+        }
+        return lastResp
+    }
+
+    private fun handle(c: Socket) {
+        var upstream: okhttp3.Response? = null
+        try {
+            c.soTimeout = 30_000
+            val inp = BufferedReader(InputStreamReader(c.getInputStream()))
+            val first = inp.readLine() ?: return
+            var reqRange: String? = null
+            var hLines = 0
+            while (hLines < 64) {
+                val l = inp.readLine() ?: break
+                if (l.isEmpty()) break
+                if (l.startsWith("Range:", ignoreCase = true)) {
+                    reqRange = l.substringAfter(':').trim().takeIf { it.isNotBlank() }
+                }
+                hLines++
+            }
+            val reqParts = first.split(" ")
+            val method = reqParts.getOrNull(0)?.uppercase() ?: "GET"
+            val raw = reqParts.getOrNull(1) ?: return
+            val out = c.getOutputStream()
+            if (raw.startsWith("/ping")) {
+                out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".toByteArray(Charsets.US_ASCII))
+                out.flush()
+                return
+            }
+            val p = params(raw)
+            val ref = p["r"]?.takeIf { it.startsWith("http") } ?: defaultReferer
+            val hk = p["hk"].orEmpty()
+            val isRawBin = p["raw"] == "1"
+            val stored = if (hk.isNotBlank()) synchronized(headerStore) { headerStore[hk] } else null
+            val target = p["u"]?.takeIf { it.startsWith("http") } ?: run {
+                out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                out.flush()
+                return
+            }
+
+            val isLikelyPlaylist = raw.startsWith("/p.m3u8")
+            val reqHeaders = buildSanitizedHeaders(stored, ref, if (isLikelyPlaylist) null else reqRange)
+            upstream = executeUpstream(target, reqHeaders, if (method == "HEAD" && !isLikelyPlaylist) "HEAD" else "GET")
+            if (upstream == null) {
+                out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                out.flush()
+                return
+            }
+            val rCode = upstream.code
+            val rCt = upstream.header("Content-Type") ?: "application/octet-stream"
+            val rFinalUrl = upstream.request.url.toString()
+            val rContentLen = upstream.header("Content-Length")?.toLongOrNull() ?: -1L
+            val rContentRange = upstream.header("Content-Range")
+            val rAcceptRanges = upstream.header("Accept-Ranges")
+
+            if (rCode >= 400) {
+                out.write("HTTP/1.1 $rCode Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                out.flush()
+                return
+            }
+
+            // Streaming trực tiếp cho file video MP4 lớn hoặc response 206 Partial Content (tránh OOM trên TV 1GB)
+            val shouldStreamDirect = !isLikelyPlaylist && (rCode == 206 || rContentLen > MAX_STREAM_IN_MEMORY || method == "HEAD")
+            if (shouldStreamDirect) {
+                val statusLine = if (rCode == 206) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
+                val hdr = StringBuilder()
+                hdr.append(statusLine).append("\r\n")
+                hdr.append("Content-Type: ").append(rCt).append("\r\n")
+                hdr.append("Access-Control-Allow-Origin: *\r\n")
+                if (!rAcceptRanges.isNullOrBlank()) hdr.append("Accept-Ranges: ").append(rAcceptRanges).append("\r\n")
+                if (!rContentRange.isNullOrBlank()) hdr.append("Content-Range: ").append(rContentRange).append("\r\n")
+                if (rContentLen >= 0) hdr.append("Content-Length: ").append(rContentLen).append("\r\n")
+                hdr.append("Connection: close\r\n\r\n")
+                out.write(hdr.toString().toByteArray(Charsets.US_ASCII))
+                if (method != "HEAD") {
+                    upstream.body?.byteStream()?.use { bs ->
+                        val buf = ByteArray(16_384)
+                        while (true) {
+                            val n = bs.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
+                out.flush()
+                return
+            }
+
+            val bytes = upstream.body?.bytes() ?: ByteArray(0)
+            if (bytes.isEmpty()) {
+                out.write("HTTP/1.1 502 Empty Body\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                out.flush()
+                return
+            }
+            val textHead = String(bytes, 0, minOf(bytes.size, 64), Charsets.UTF_8).trimStart()
+            val isM3u8Payload = !isRawBin && textHead.startsWith("#EXTM3U")
+            if (isLikelyPlaylist || isM3u8Payload) {
+                val txt = String(bytes, Charsets.UTF_8)
+                val body = if (txt.trimStart().startsWith("#EXTM3U")) {
+                    rewrite(txt, rFinalUrl, ref, hk).toByteArray(Charsets.UTF_8)
+                } else bytes
+                out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                if (method != "HEAD") out.write(body)
+                out.flush()
+                return
+            }
+
+            val off = if (isRawBin) -1 else tsOffset(bytes)
+            val data = if (off > 0) bytes.copyOfRange(off, bytes.size) else bytes
+            val type = if (off >= 0 && !isMp4Box(bytes)) "video/mp2t" else rCt
+            out.write("HTTP/1.1 200 OK\r\nContent-Type: $type\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${data.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            if (method != "HEAD") out.write(data)
+            out.flush()
+        } catch (_: Throwable) {
+        } finally {
+            try { upstream?.close() } catch (_: Throwable) {}
+            try { c.close() } catch (_: Throwable) {}
+        }
     }
 }
 
@@ -1679,6 +1982,17 @@ class VidSrcFyiProvider : MainAPI() {
         return if (u.startsWith("/")) host + u else "$host/$u"
     }
 
+    private fun qualityFromHeight(h: Int?): Int = when {
+        h == null -> Qualities.P1080.value
+        h >= 2160 -> Qualities.P2160.value
+        h >= 1440 -> Qualities.P1440.value
+        h >= 1080 -> Qualities.P1080.value
+        h >= 720 -> Qualities.P720.value
+        h >= 480 -> Qualities.P480.value
+        h >= 360 -> Qualities.P360.value
+        else -> Qualities.Unknown.value
+    }
+
     private fun probeStreamTypeBounded(
         rawUrl: String,
         headers: Map<String, String>
@@ -1686,7 +2000,12 @@ class VidSrcFyiProvider : MainAPI() {
         for (client in httpClients) {
             val res = runCatching {
                 val rb = Request.Builder().url(rawUrl)
-                headers.forEach { (k, v) -> rb.header(k, v) }
+                headers.forEach { (k, v) ->
+                    val low = k.lowercase()
+                    if (v.isNotBlank() && low != "accept-encoding" && low != "host" && low != "connection") {
+                        rb.header(k, v)
+                    }
+                }
                 client.newCall(rb.build()).execute().use { resp ->
                     val code = resp.code
                     val ct = (resp.header("Content-Type") ?: "").lowercase()
@@ -1884,18 +2203,111 @@ class VidSrcFyiProvider : MainAPI() {
                     val streamUrl = capturedUrl ?: continue
                     val origin = Regex("""^(https?://[^/]+)""").find(innerEmbed)?.groupValues?.getOrNull(1)
                         ?: "https://stellarconductornexus.com"
-                    val cookie = buildCookieFor(streamUrl, "$origin/")
-                    val playHeaders = capturedHdrs.toMutableMap().apply {
-                        put("User-Agent", capturedUa)
-                        put("Referer", "$origin/")
-                        put("Origin", origin)
-                        if (cookie.isNotEmpty()) put("Cookie", cookie)
+                    val capRef = capturedHdrs.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+                        ?.takeIf { it.startsWith("http") } ?: "$origin/"
+                    val capOrig = capturedHdrs.entries.firstOrNull { it.key.equals("Origin", true) }?.value
+                        ?.takeIf { it.startsWith("http") }
+                        ?: (Regex("""^(https?://[^/]+)""").find(capRef)?.groupValues?.getOrNull(1) ?: origin)
+                    val cookie = buildCookieFor(streamUrl, capRef)
+                    val playHeaders = LinkedHashMap<String, String>()
+                    capturedHdrs.forEach { (k, v) ->
+                        val low = k.lowercase()
+                        if (v.isNotBlank() && low != "accept-encoding" && low != "host" && low != "connection") {
+                            playHeaders[k] = v
+                        }
                     }
+                    playHeaders["User-Agent"] = capturedUa
+                    playHeaders["Referer"] = capRef
+                    playHeaders["Origin"] = capOrig
+                    if (cookie.isNotEmpty()) playHeaders["Cookie"] = cookie
 
                     val (detectedType, probeCode, snippet) = probeStreamTypeBounded(streamUrl, playHeaders)
                     if (detectedType == null) {
                         ClipboardLogger.logAndCopy("Attempt $attempt Dead", "HTTP $probeCode -> ${streamUrl.take(120)}")
                         continue
+                    }
+
+                    if (!seenStreamUrls.add(streamUrl)) continue
+
+                    // Khởi tạo VidSrcFyiLocalProxy (127.0.0.1) để mọi M3U8/MP4 qua OkHttp + DoH DNS + TLS Android 7 + tước header PNG giả
+                    VidSrcFyiLocalProxy.clients = httpClients
+                    VidSrcFyiLocalProxy.ua = capturedUa
+                    VidSrcFyiLocalProxy.defaultReferer = capRef
+                    val proxyOk = runCatching {
+                        httpSync("http://127.0.0.1:${VidSrcFyiLocalProxy.port()}/ping")?.third?.trim() == "ok"
+                    }.getOrDefault(false)
+
+                    if (proxyOk && (detectedType == ExtractorLinkType.M3U8 || detectedType == ExtractorLinkType.VIDEO)) {
+                        val hk = VidSrcFyiLocalProxy.registerHeaders(playHeaders)
+                        if (detectedType == ExtractorLinkType.M3U8) {
+                            val hasAudio = snippet.contains("#EXT-X-MEDIA:TYPE=AUDIO", ignoreCase = true)
+                            val maxHeight = Regex("""RESOLUTION=\d+x(\d+)""")
+                                .findAll(snippet)
+                                .mapNotNull { it.groupValues[1].toIntOrNull() }
+                                .maxOrNull()
+                            val autoUrl = VidSrcFyiLocalProxy.wrap(streamUrl, true, capRef, hk)
+                            callback.invoke(
+                                newExtractorLink(
+                                    source = this.name,
+                                    name = if (hasAudio) "VidSrc.fyi (HLS Multi-Audio)" else "VidSrc.fyi (Auto ${maxHeight?.let { "${it}p" } ?: "HLS"})".trim(),
+                                    url = autoUrl,
+                                    type = ExtractorLinkType.M3U8
+                                ) {
+                                    this.referer = ""
+                                    this.quality = qualityFromHeight(maxHeight)
+                                    this.headers = emptyMap()
+                                }
+                            )
+                            emittedLinks++
+
+                            var variantCount = 0
+                            if (!hasAudio && snippet.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                                val lines = snippet.lines()
+                                for (i in lines.indices) {
+                                    if (variantCount >= 4) break
+                                    if (!lines[i].startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) continue
+                                    val uri = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.trim() ?: continue
+                                    val height = Regex("""RESOLUTION=\d+x(\d+)""").find(lines[i])?.groupValues?.get(1)?.toIntOrNull()
+                                    val proxiedVariant = VidSrcFyiLocalProxy.wrap(absUrl(streamUrl, uri), true, capRef, hk)
+                                    callback.invoke(
+                                        newExtractorLink(
+                                            source = this.name,
+                                            name = "VidSrc.fyi (${height?.let { "${it}p" } ?: "HD"})",
+                                            url = proxiedVariant,
+                                            type = ExtractorLinkType.M3U8
+                                        ) {
+                                            this.referer = ""
+                                            this.quality = qualityFromHeight(height)
+                                            this.headers = emptyMap()
+                                        }
+                                    )
+                                    variantCount++
+                                    emittedLinks++
+                                }
+                            }
+                            ClipboardLogger.logAndCopy(
+                                "Live/Proxy",
+                                "HTTP $probeCode (Proxy 127.0.0.1 · ${if (hasAudio) "Multi-Audio" else "${1 + variantCount} link"}) -> ${streamUrl.take(90)}"
+                            )
+                            break
+                        } else {
+                            val proxiedMp4 = VidSrcFyiLocalProxy.wrap(streamUrl, false, capRef, hk)
+                            callback.invoke(
+                                newExtractorLink(
+                                    source = this.name,
+                                    name = "VidSrc.fyi (MP4 Proxy)",
+                                    url = proxiedMp4,
+                                    type = ExtractorLinkType.VIDEO
+                                ) {
+                                    this.referer = ""
+                                    this.quality = Qualities.P1080.value
+                                    this.headers = emptyMap()
+                                }
+                            )
+                            emittedLinks++
+                            ClipboardLogger.logAndCopy("Live/Proxy", "HTTP $probeCode (MP4 127.0.0.1) -> ${streamUrl.take(90)}")
+                            break
+                        }
                     }
 
                     val finalUrl = when (detectedType) {
@@ -1906,8 +2318,6 @@ class VidSrcFyiProvider : MainAPI() {
                         else -> streamUrl
                     }
 
-                    if (!seenStreamUrls.add(finalUrl)) continue
-
                     val isMuxedHls = detectedType == ExtractorLinkType.M3U8 &&
                         !snippet.contains("#EXT-X-MEDIA:TYPE=AUDIO", ignoreCase = true) &&
                         snippet.contains("#EXT-X-STREAM-INF", ignoreCase = true)
@@ -1917,7 +2327,7 @@ class VidSrcFyiProvider : MainAPI() {
                             M3u8Helper.generateM3u8(
                                 source = this.name,
                                 streamUrl = finalUrl,
-                                referer = "$origin/",
+                                referer = capRef,
                                 headers = playHeaders
                             )
                         }.getOrDefault(emptyList())
@@ -1943,7 +2353,7 @@ class VidSrcFyiProvider : MainAPI() {
                             url = finalUrl,
                             type = detectedType
                         ) {
-                            this.referer = "$origin/"
+                            this.referer = capRef
                             this.quality = Qualities.P1080.value
                             this.headers = playHeaders
                         }
