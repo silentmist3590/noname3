@@ -4,10 +4,10 @@ plugins {
 
 cloudstream {
     language = "en"
-    description = "VidNest (vidnext.pro) - Movies & TV Series with Catalog API, Nova/Zenith/Comet/Raven HLS & DASH servers, and multi-language subtitles"
+    description = "VidNest (vidnext.pro) - Nova/Comet/Raven/Zenith HLS & DASH + VidNestLocalProxy + Phụ đề 2 VI + 1 EN (OpenSubs & SubDL)"
     authors = listOf("TJ-Plugins")
     status = 1
-    version = 1
+    version = 2
     tvTypes = listOf("Movie", "TvSeries")
     iconUrl = "https://vidnext.pro/favicon.svg"
 }
