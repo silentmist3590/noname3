@@ -113,9 +113,9 @@ private object VidNestDns {
             val addrs = runCatching {
                 val req = Request.Builder().url(ep).header("Accept", "application/dns-json").build()
                 dohClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use emptyList()
+                    if (!resp.isSuccessful) return@use emptyList<InetAddress>()
                     val json = JSONObject(resp.body?.string().orEmpty())
-                    val ans = json.optJSONArray("Answer") ?: return@use emptyList()
+                    val ans = json.optJSONArray("Answer") ?: return@use emptyList<InetAddress>()
                     val out = ArrayList<InetAddress>(ans.length())
                     for (i in 0 until ans.length()) {
                         val item = ans.optJSONObject(i) ?: continue
@@ -342,7 +342,7 @@ private object VidNestLocalProxy {
         }
         val parentBase = finalUrl.substringBeforeLast('/') + "/"
         val proxiedParent = "http://127.0.0.1:$p/d/$hkSeg/$b64Ref/${b64UrlEnc(parentBase)}/"
-        return Regex("""(<MPD[^>]*>)""", RegexOption.IGNORE_CASE).replaceFirst(cleanXml) { m ->
+        return Regex("""(<MPD\b[^>]*>)""", RegexOption.IGNORE_CASE).replaceFirst(cleanXml) { m ->
             "${m.groupValues[1]}\n  <BaseURL>$proxiedParent</BaseURL>"
         }
     }
@@ -777,9 +777,9 @@ private object VidNestSubtitles {
     ): List<Future<List<SubCandidate>>> {
         ClipboardLogger.logAndCopy("SUBS", "Tìm song song 2 VI + 1 EN (OpenSubs & SubDL) | imdb=${imdbId ?: "-"} tmdb=${tmdbId ?: "-"} title=${title ?: "-"}")
         return listOf(
-            pool.submit(Callable { fromOpenSubtitlesQuota(clients, imdbId, tmdbId, title, season, episode, isTv, "vie", TARGET_OS_VI) }),
-            pool.submit(Callable { fromOpenSubtitlesQuota(clients, imdbId, tmdbId, title, season, episode, isTv, "eng", TARGET_OS_EN) }),
-            pool.submit(Callable { fromSubDLQuota(clients, imdbId, tmdbId, title, year, season, episode, isTv) })
+            pool.submit(Callable<List<SubCandidate>> { fromOpenSubtitlesQuota(clients, imdbId, tmdbId, title, season, episode, isTv, "vie", TARGET_OS_VI) }),
+            pool.submit(Callable<List<SubCandidate>> { fromOpenSubtitlesQuota(clients, imdbId, tmdbId, title, season, episode, isTv, "eng", TARGET_OS_EN) }),
+            pool.submit(Callable<List<SubCandidate>> { fromSubDLQuota(clients, imdbId, tmdbId, title, year, season, episode, isTv) })
         )
     }
 
@@ -1424,7 +1424,7 @@ class VidNestProvider : MainAPI() {
         val pool = Executors.newFixedThreadPool(minOf(4, entries.size))
         return try {
             val futs = entries.map { entry ->
-                entry to pool.submit(Callable { resolvePosterSync(entry.type, entry.tmdbId) })
+                entry to pool.submit(Callable<String> { resolvePosterSync(entry.type, entry.tmdbId) })
             }
             futs.map { (entry, fut) ->
                 val poster = runCatching { fut.get(6, TimeUnit.SECONDS) }.getOrDefault("")
@@ -1497,17 +1497,17 @@ class VidNestProvider : MainAPI() {
         if (q.length >= 3) {
             val pool = Executors.newFixedThreadPool(2)
             val catalogEntries = try {
-                val futs = listOf("movies" to "movie", "tv" to "tv").map { (endpoint, type) ->
-                    pool.submit(Callable {
+                val futs: List<Future<List<CatalogEntry>>> = listOf("movies" to "movie", "tv" to "tv").map { (endpoint, type) ->
+                    pool.submit(Callable<List<CatalogEntry>> {
                         val body = httpSync(
                             "$mainUrl/api/discover/$endpoint?query=$encoded&resultsPerPage=20",
                             mapOf("User-Agent" to ua, "Accept" to "application/json")
-                        )?.third ?: return@Callable emptyList()
+                        )?.third ?: return@Callable emptyList<CatalogEntry>()
                         val arr = runCatching { JSONObject(body).optJSONArray("data") }.getOrNull() ?: JSONArray()
                         parseCatalogArray(arr, type)
                     })
                 }
-                futs.flatMap { runCatching { it.get(10, TimeUnit.SECONDS) }.getOrDefault(emptyList()) }
+                futs.flatMap { runCatching { it.get(10, TimeUnit.SECONDS) }.getOrDefault(emptyList<CatalogEntry>()) }
             } finally {
                 pool.shutdownNow()
             }
@@ -1921,7 +1921,7 @@ class VidNestProvider : MainAPI() {
             val playHeaders = playbackHeaders()
 
             // 2. Truy vấn đồng thời endpoint phụ đề gốc VidNest + 4 server stream (Nova, Comet, Raven, Zenith)
-            val dedicatedSubFuture = serverPool.submit(Callable {
+            val dedicatedSubFuture = serverPool.submit(Callable<List<ResolvedSub>> {
                 val subUrl = "$mainUrl/api/stream/v1/subtitles/$streamPath"
                 val resp = httpSync(subUrl, reqHeaders)
                 if (resp != null && resp.first in 200..299) {
@@ -1929,12 +1929,12 @@ class VidNestProvider : MainAPI() {
                     extractTracks(json?.optJSONArray("tracks"), "VidNest")
                 } else {
                     ClipboardLogger.logAndCopy("Subtitles", "VidNest native HTTP ${resp?.first ?: 0}")
-                    emptyList()
+                    emptyList<ResolvedSub>()
                 }
             })
 
             val serverFutures = servers.map { srv ->
-                serverPool.submit(Callable { queryVidNestServer(srv, streamPath, reqHeaders, playHeaders) })
+                serverPool.submit(Callable<ServerFetchResult> { queryVidNestServer(srv, streamPath, reqHeaders, playHeaders) })
             }
 
             val dedicatedSubs = runCatching { dedicatedSubFuture.get(10, TimeUnit.SECONDS) }.getOrDefault(emptyList())
@@ -2032,13 +2032,14 @@ class VidNestProvider : MainAPI() {
                                         val warmPool = Executors.newFixedThreadPool(minOf(3, variantTargets.size))
                                         try {
                                             val futs = variantTargets.map { (_, vUrl) ->
-                                                warmPool.submit(Callable {
+                                                warmPool.submit(Callable<Unit> {
                                                     runCatching {
                                                         val vp = probeStreamTypeBounded(vUrl, playHeaders)
                                                         if (vp.type == ExtractorLinkType.M3U8 && vp.rawBytes.isNotEmpty()) {
                                                             VidNestLocalProxy.seedPlaylist(vUrl, vp.finalUrl, vp.rawBytes)
                                                         }
                                                     }
+                                                    Unit
                                                 })
                                             }
                                             futs.forEach { runCatching { it.get(4, TimeUnit.SECONDS) } }
