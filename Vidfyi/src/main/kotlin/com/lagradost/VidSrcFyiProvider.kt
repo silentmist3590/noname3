@@ -177,13 +177,34 @@ private object VidSrcFyiLocalProxy {
     @Volatile private var pool: ExecutorService? = null
     @Volatile var clients: List<OkHttpClient> = emptyList()
     @Volatile var ua: String = ""
+    @Volatile var desktopUa: String =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     @Volatile var defaultReferer: String = "https://stellarconductornexus.com/"
 
     private const val MAX_STREAM_IN_MEMORY = 8 * 1024 * 1024L
+    private const val PLAYLIST_CACHE_TTL_MS = 15_000L
     private val headerCounter = AtomicInteger(0)
     private val headerStore = object : LinkedHashMap<String, Map<String, String>>(24, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, String>>?): Boolean =
             size > 32
+    }
+    private val playlistCache = object : LinkedHashMap<String, Triple<Long, String, ByteArray>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Triple<Long, String, ByteArray>>?): Boolean =
+            size > 12
+    }
+    private val loggedErrKeys = Collections.synchronizedSet(LinkedHashSet<String>())
+
+    fun clearRuntimeLogs() {
+        loggedErrKeys.clear()
+    }
+
+    private fun logProxyFail(tag: String, code: Int, url: String) {
+        val host = Regex("""^https?://([^/]+)""").find(url)?.groupValues?.getOrNull(1) ?: "unknown"
+        val key = "$tag:$code:$host"
+        if (loggedErrKeys.size < 8 && loggedErrKeys.add(key)) {
+            ClipboardLogger.logAndCopy("PROXY/ERR", "$tag HTTP $code -> ${url.take(120)}")
+            ClipboardLogger.flushNow()
+        }
     }
 
     fun port(): Int = synchronized(this) {
@@ -239,11 +260,21 @@ private object VidSrcFyiLocalProxy {
         return "http://127.0.0.1:${port()}/" + (if (playlist) "p.m3u8" else "seg") + "?u=" + enc(url) + "&r=" + enc(ref) + hkPart + rawPart
     }
 
-    private fun abs(base: String, u: String): String =
-        try { URI(base).resolve(u.replace("\\/", "/")).toString() } catch (_: Throwable) { u }
+    private fun abs(base: String, u: String): String {
+        val clean = u.trim().replace("\\/", "/").replace(" ", "%20")
+        if (clean.startsWith("http", ignoreCase = true)) return clean
+        if (clean.startsWith("//")) return "https:$clean"
+        val resolved = runCatching { URI(base).resolve(clean).toString() }.getOrNull()
+        if (!resolved.isNullOrBlank() && resolved.startsWith("http", ignoreCase = true)) return resolved
+        val origin = Regex("""^(https?://[^/]+)""").find(base)?.groupValues?.getOrNull(1) ?: return clean
+        return if (clean.startsWith("/")) origin + clean else base.substringBeforeLast('/') + "/" + clean
+    }
+
+    private fun stripBomAndLeading(s: String): String =
+        s.removePrefix("\uFEFF").trimStart()
 
     private fun rewrite(text: String, base: String, ref: String, hk: String): String {
-        val lines = text.replace("\r\n", "\n").lines()
+        val lines = text.removePrefix("\uFEFF").replace("\r\n", "\n").lines()
         val out = ArrayList<String>(lines.size)
         var nextIsPlaylist = false
         for (l in lines) {
@@ -254,7 +285,7 @@ private object VidSrcFyiLocalProxy {
             if (l.startsWith("#")) {
                 val isMediaPl = l.startsWith("#EXT-X-MEDIA", true) || l.startsWith("#EXT-X-I-FRAME-STREAM-INF", true)
                 val isRawBin = l.startsWith("#EXT-X-KEY", true) || l.startsWith("#EXT-X-MAP", true)
-                val rewrittenLine = Regex("URI=\"([^\"]+)\"").replace(l) { m ->
+                val rewrittenLine = Regex("URI=[\"']([^\"']+)[\"']").replace(l) { m ->
                     val target = abs(base, m.groupValues[1])
                     val pl = if (isRawBin) false else (isMediaPl || isPlaylistUrl(target))
                     "URI=\"" + wrap(target, pl, ref, hk, raw = isRawBin) + "\""
@@ -296,17 +327,18 @@ private object VidSrcFyiLocalProxy {
 
     private fun buildSanitizedHeaders(stored: Map<String, String>?, ref: String, rangeHeader: String?): Map<String, String> {
         val reqHeaders = LinkedHashMap<String, String>()
-        reqHeaders["User-Agent"] = ua
+        reqHeaders["User-Agent"] = ua.ifBlank { desktopUa }
         reqHeaders["Referer"] = ref
         stored?.forEach { (k, v) ->
             if (v.isBlank()) return@forEach
             val low = k.lowercase()
             if (low == "accept-encoding" || low == "host" || low == "connection" ||
-                low == "content-length" || low == "range" || low == "if-modified-since" || low == "if-none-match"
+                low == "content-length" || low == "range" || low == "if-modified-since" ||
+                low == "if-none-match" || low == "x-requested-with"
             ) return@forEach
             reqHeaders[k] = v
         }
-        if (!rangeHeader.isNullOrBlank()) {
+        if (!rangeHeader.isNullOrBlank() && !rangeHeader.equals("bytes=0-", ignoreCase = true)) {
             reqHeaders["Range"] = rangeHeader
         }
         return reqHeaders
@@ -314,19 +346,29 @@ private object VidSrcFyiLocalProxy {
 
     private fun executeUpstream(url: String, headers: Map<String, String>, method: String = "GET"): okhttp3.Response? {
         val activeClients = clients.ifEmpty { listOf(app.baseClient) }
-        var lastResp: okhttp3.Response? = null
-        val headerSets = ArrayList<Map<String, String>>(2).apply {
+        val targetOrigin = Regex("""^(https?://[^/]+)""").find(url)?.groupValues?.getOrNull(1)?.let { "$it/" }
+        val effUa = headers["User-Agent"]?.takeIf { it.isNotBlank() } ?: ua.ifBlank { desktopUa }
+        val effRef = headers["Referer"]?.takeIf { it.startsWith("http") }
+
+        val headerSets = ArrayList<Map<String, String>>(6).apply {
             add(headers)
-            if (headers.keys.any { it.equals("Origin", true) || it.equals("Cookie", true) }) {
-                val minimal = LinkedHashMap<String, String>()
-                headers.forEach { (k, v) ->
-                    if (!k.equals("Origin", true) && !k.equals("Cookie", true) && !k.startsWith("sec-", true)) {
-                        minimal[k] = v
-                    }
-                }
-                add(minimal)
+            val noOrigin = LinkedHashMap<String, String>().apply {
+                put("User-Agent", effUa)
+                if (effRef != null) put("Referer", effRef)
+            }
+            if (noOrigin != headers) add(noOrigin)
+            if (targetOrigin != null && targetOrigin != effRef) {
+                add(mapOf("User-Agent" to effUa, "Referer" to targetOrigin))
+            }
+            add(mapOf("User-Agent" to effUa))
+            if (desktopUa.isNotBlank() && desktopUa != effUa) {
+                if (targetOrigin != null) add(mapOf("User-Agent" to desktopUa, "Referer" to targetOrigin))
+                add(mapOf("User-Agent" to desktopUa))
             }
         }
+
+        var lastResp: okhttp3.Response? = null
+        val retryableCodes = setOf(400, 401, 403, 406)
         for (hdrSet in headerSets) {
             for (client in activeClients) {
                 lastResp?.close()
@@ -340,10 +382,10 @@ private object VidSrcFyiLocalProxy {
                 if (resp != null) {
                     if (resp.code in 200..399) return resp
                     lastResp = resp
-                    if (resp.code != 403 && resp.code != 406) break
+                    if (resp.code !in retryableCodes) break
                 }
             }
-            if (lastResp != null && lastResp.code !in listOf(403, 406)) break
+            if (lastResp != null && lastResp.code !in retryableCodes) break
         }
         return lastResp
     }
@@ -379,15 +421,29 @@ private object VidSrcFyiLocalProxy {
             val isRawBin = p["raw"] == "1"
             val stored = if (hk.isNotBlank()) synchronized(headerStore) { headerStore[hk] } else null
             val target = p["u"]?.takeIf { it.startsWith("http") } ?: run {
+                logProxyFail("BAD_URL", 400, raw)
                 out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 out.flush()
                 return
             }
 
             val isLikelyPlaylist = raw.startsWith("/p.m3u8")
+            if (isLikelyPlaylist) {
+                val cached = synchronized(playlistCache) { playlistCache[target] }
+                if (cached != null && System.currentTimeMillis() - cached.first < PLAYLIST_CACHE_TTL_MS) {
+                    val txt = String(cached.third, Charsets.UTF_8)
+                    val body = rewrite(txt, cached.second, ref, hk).toByteArray(Charsets.UTF_8)
+                    out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    if (method != "HEAD") out.write(body)
+                    out.flush()
+                    return
+                }
+            }
+
             val reqHeaders = buildSanitizedHeaders(stored, ref, if (isLikelyPlaylist) null else reqRange)
             upstream = executeUpstream(target, reqHeaders, if (method == "HEAD" && !isLikelyPlaylist) "HEAD" else "GET")
             if (upstream == null) {
+                logProxyFail("NET", 502, target)
                 out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 out.flush()
                 return
@@ -400,13 +456,16 @@ private object VidSrcFyiLocalProxy {
             val rAcceptRanges = upstream.header("Accept-Ranges")
 
             if (rCode >= 400) {
+                logProxyFail("UPSTREAM", rCode, rFinalUrl)
                 out.write("HTTP/1.1 $rCode Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 out.flush()
                 return
             }
 
             // Streaming trực tiếp cho file video MP4 lớn hoặc response 206 Partial Content (tránh OOM trên TV 1GB)
-            val shouldStreamDirect = !isLikelyPlaylist && (rCode == 206 || rContentLen > MAX_STREAM_IN_MEMORY || method == "HEAD")
+            val isTextOrPlaylistCt = rCt.contains("mpegurl", true) || rCt.startsWith("text/", true)
+            val shouldStreamDirect = !isLikelyPlaylist && !isTextOrPlaylistCt &&
+                (rCode == 206 || rContentLen > MAX_STREAM_IN_MEMORY || method == "HEAD")
             if (shouldStreamDirect) {
                 val statusLine = if (rCode == 206) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
                 val hdr = StringBuilder()
@@ -434,15 +493,21 @@ private object VidSrcFyiLocalProxy {
 
             val bytes = upstream.body?.bytes() ?: ByteArray(0)
             if (bytes.isEmpty()) {
+                logProxyFail("EMPTY", 502, rFinalUrl)
                 out.write("HTTP/1.1 502 Empty Body\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 out.flush()
                 return
             }
-            val textHead = String(bytes, 0, minOf(bytes.size, 64), Charsets.UTF_8).trimStart()
+            val textHead = stripBomAndLeading(String(bytes, 0, minOf(bytes.size, 96), Charsets.UTF_8))
             val isM3u8Payload = !isRawBin && textHead.startsWith("#EXTM3U")
             if (isLikelyPlaylist || isM3u8Payload) {
                 val txt = String(bytes, Charsets.UTF_8)
-                val body = if (txt.trimStart().startsWith("#EXTM3U")) {
+                val body = if (stripBomAndLeading(txt).startsWith("#EXTM3U")) {
+                    if (bytes.size <= 524_288) {
+                        synchronized(playlistCache) {
+                            playlistCache[target] = Triple(System.currentTimeMillis(), rFinalUrl, bytes)
+                        }
+                    }
                     rewrite(txt, rFinalUrl, ref, hk).toByteArray(Charsets.UTF_8)
                 } else bytes
                 out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
@@ -1105,7 +1170,28 @@ class VidSrcFyiProvider : MainAPI() {
                 }
             }
             .build()
-        listOf(primary, fallback)
+        val pureDoh = OkHttpClient.Builder()
+            .dns(VidSrcFyiDns.dohFirst)
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .apply {
+                runCatching {
+                    val tm = object : X509TrustManager {
+                        override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                    }
+                    val sc = SSLContext.getInstance("TLS")
+                    sc.init(null, arrayOf<TrustManager>(tm), SecureRandom())
+                    sslSocketFactory(sc.socketFactory, tm)
+                    hostnameVerifier(HostnameVerifier { _, _ -> true })
+                }
+            }
+            .build()
+        listOf(primary, fallback, pureDoh)
     }
 
     override val mainPage = mainPageOf(
@@ -1976,10 +2062,13 @@ class VidSrcFyiProvider : MainAPI() {
         s.replace("\\u0026", "&").replace("\\/", "/").replace("&amp;", "&")
 
     private fun absUrl(base: String, u: String): String {
-        if (u.startsWith("http", ignoreCase = true)) return u
-        if (u.startsWith("//")) return "https:$u"
-        val host = Regex("""^(https?://[^/]+)""").find(base)?.groupValues?.getOrNull(1) ?: return u
-        return if (u.startsWith("/")) host + u else "$host/$u"
+        val clean = u.trim()
+        if (clean.startsWith("http", ignoreCase = true)) return clean
+        if (clean.startsWith("//")) return "https:$clean"
+        val resolved = runCatching { URI(base).resolve(clean.replace(" ", "%20")).toString() }.getOrNull()
+        if (!resolved.isNullOrBlank() && resolved.startsWith("http", ignoreCase = true)) return resolved
+        val host = Regex("""^(https?://[^/]+)""").find(base)?.groupValues?.getOrNull(1) ?: return clean
+        return if (clean.startsWith("/")) host + clean else base.substringBeforeLast('/') + "/" + clean
     }
 
     private fun qualityFromHeight(h: Int?): Int = when {
@@ -2232,7 +2321,9 @@ class VidSrcFyiProvider : MainAPI() {
                     // Khởi tạo VidSrcFyiLocalProxy (127.0.0.1) để mọi M3U8/MP4 qua OkHttp + DoH DNS + TLS Android 7 + tước header PNG giả
                     VidSrcFyiLocalProxy.clients = httpClients
                     VidSrcFyiLocalProxy.ua = capturedUa
+                    VidSrcFyiLocalProxy.desktopUa = ua
                     VidSrcFyiLocalProxy.defaultReferer = capRef
+                    VidSrcFyiLocalProxy.clearRuntimeLogs()
                     val proxyOk = runCatching {
                         httpSync("http://127.0.0.1:${VidSrcFyiLocalProxy.port()}/ping")?.third?.trim() == "ok"
                     }.getOrDefault(false)
