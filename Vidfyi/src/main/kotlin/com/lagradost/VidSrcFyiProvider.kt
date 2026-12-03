@@ -255,7 +255,7 @@ private object VidSrcFyiSubServer {
  * - Tự giải nén .zip / .gz, bỏ qua .rar / .7z để thử bản khác, chuẩn hóa UTF-8 / Windows-1258.
  */
 private object VidSrcFyiSubtitles {
-    private const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
+    private const val SUBDL_API_KEY = ""
     private const val MAX_ARCHIVE_BYTES = 2_097_152
     private const val TARGET_OS_VI = 2
     private const val TARGET_OS_EN = 1
@@ -770,7 +770,7 @@ class VidSrcFyiProvider : MainAPI() {
         "createlouisville.org", "tagivi.com", "histats.com", "acscdn.com",
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
         "popads.net", "onclickads.net", "propellerads.com", "popcash.net",
-        "adsterra.com", "adcash.com", "rtmark.net", "disable-devtool"
+        "adsterra.com", "adcash.com", "rtmark.net"
     )
 
     private val httpClients: List<OkHttpClient> by lazy {
@@ -1216,8 +1216,11 @@ class VidSrcFyiProvider : MainAPI() {
                     var cfLogged = false
                     var cfFailRetried = false
                     var retryCount = 0
+                    var autoTapCount = 0
+                    var lastAutoTapAt = 0L
                     var currentPageUrl = pageUrl
                     val capturedSubs = Collections.synchronizedSet(LinkedHashSet<String>())
+                    val candidateReqs = Collections.synchronizedMap(LinkedHashMap<String, Map<String, String>>())
                     val popups = Collections.synchronizedList(ArrayList<WebView>())
                     val pageHost = Regex("""^https?://([^/]+)""").find(pageUrl)?.groupValues?.getOrNull(1) ?: ""
 
@@ -1274,6 +1277,7 @@ class VidSrcFyiProvider : MainAPI() {
                         setOnClickListener {
                             turnstilePassed.set(false)
                             hooksInjected = false
+                            autoTapCount = 0
                             wv.settings.blockNetworkImage = false
                             wv.settings.loadsImagesAutomatically = true
                             wv.loadUrl(pageUrl, mapOf("Referer" to referer))
@@ -1293,22 +1297,31 @@ class VidSrcFyiProvider : MainAPI() {
                     topBar.addView(reloadBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = 8 })
                     topBar.addView(closeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = 8 })
 
-                    val streamRegex = Regex("""\.m3u8|\.mpd|\.mp4(?:\?|$)|master\.txt|playlist\.txt""", RegexOption.IGNORE_CASE)
+                    val streamRegex = Regex(
+                        """\.(?:m3u8|mpd)(?:[?#]|$)|\.mp4(?:[?#]|$)|(?:master|playlist|index|manifest|chunklist)\.(?:txt|m3u8?|mpd)(?:[?#]|$)|/hls/.*\.(?:m3u8?|txt|png|jpg|webp|bin)(?:[?#]|$)|mime=(?:application/vnd\.apple\.mpegurl|video/)""",
+                        RegexOption.IGNORE_CASE
+                    )
                     val subRegex = Regex("""\.(vtt|srt)(\?|$)""", RegexOption.IGNORE_CASE)
-                    val junkRegex = Regex("""\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf)(\?|$)""", RegexOption.IGNORE_CASE)
+                    val staticNoiseRegex = Regex("""\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf|js)(\?|$)""", RegexOption.IGNORE_CASE)
 
                     CookieManager.getInstance().setAcceptCookie(true)
                     CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
 
                     fun injectPlayerHooks(view: WebView?) {
-                        if (!turnstilePassed.get() || hooksInjected || finished.get()) return
+                        if (!turnstilePassed.get() || finished.get()) return
                         hooksInjected = true
                         val hookJs = "(function(){" +
-                            "if(window.__csVidFyiHooked)return;window.__csVidFyiHooked=true;" +
-                            "try{window.open=function(){return {closed:false,focus:function(){},close:function(){},blur:function(){}}};}catch(e){}" +
-                            "var re=/(\\.m3u8|\\.mpd|\\.mp4(\\?|$)|master\\.txt|playlist\\.txt)/i;" +
-                            "var of=window.fetch;if(of){window.fetch=function(u,o){try{var s=(typeof u==='string')?u:(u&&u.url||'');if(re.test(s))console.log('HOOK_VIDEO_URL:'+s);}catch(e){}return of.apply(this,arguments);};}" +
-                            "var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{if(typeof u==='string'&&re.test(u))console.log('HOOK_VIDEO_URL:'+u);}catch(e){}return xo.apply(this,arguments);};" +
+                            "var re=/(\\.m3u8|\\.mpd|\\.mp4(\\?|$)|(?:master|playlist|index|manifest|chunklist)\\.(?:txt|m3u8?|mpd))/i;" +
+                            "var urlInBody=/https?:\\/\\/[^\\x22'\\s<>\\\\]+?(?:\\.m3u8|\\.mpd|master\\.txt|playlist\\.txt|index\\.txt)(?:[^\\x22'\\s<>\\\\]*)?/i;" +
+                            "function scanText(u,t){if(!t)return;var tr=String(t).trimStart();if(tr.indexOf('#EXTM3U')===0||tr.indexOf('<MPD')===0){if(u&&u.indexOf('http')===0)console.log('HOOK_VIDEO_URL:'+u);return;}var m=urlInBody.exec(t);if(m&&m[0]){console.log('HOOK_VIDEO_URL:'+m[0].split('\\/').join('/'));}}" +
+                            "function hookWin(w){if(!w||w.__csVidFyiHooked)return;w.__csVidFyiHooked=true;" +
+                            "try{w.open=function(){return {closed:false,focus:function(){},close:function(){},blur:function(){}}};}catch(e){}" +
+                            "try{var of=w.fetch;if(of){w.fetch=function(u,o){var s=(typeof u==='string')?u:(u&&u.url||'');try{if(re.test(s))console.log('HOOK_VIDEO_URL:'+s);}catch(e){}return of.apply(this,arguments).then(function(r){try{if(r&&r.clone){var ru=r.url||s;r.clone().text().then(function(txt){scanText(ru,txt.slice(0,16384));}).catch(function(){});}}catch(e){}return r;});};}}catch(e){}" +
+                            "try{var xo=w.XMLHttpRequest.prototype.open;w.XMLHttpRequest.prototype.open=function(m,u){this.__csUrl=u;try{if(typeof u==='string'&&re.test(u))console.log('HOOK_VIDEO_URL:'+u);}catch(e){}return xo.apply(this,arguments);};" +
+                            "var xs=w.XMLHttpRequest.prototype.send;w.XMLHttpRequest.prototype.send=function(){try{this.addEventListener('load',function(){try{scanText(this.responseURL||this.__csUrl||'',(this.responseText||'').slice(0,16384));}catch(e){}});}catch(e){}return xs.apply(this,arguments);};}catch(e){}" +
+                            "try{var d=w.document;if(d){var ifs=d.querySelectorAll('iframe');for(var i=0;i<ifs.length;i++){try{if(ifs[i].contentWindow)hookWin(ifs[i].contentWindow);}catch(e){}}}}catch(e){}" +
+                            "}" +
+                            "hookWin(window);" +
                             "})();"
                         runCatching { view?.evaluateJavascript(hookJs, null) }
                     }
@@ -1334,7 +1347,7 @@ class VidSrcFyiProvider : MainAPI() {
                         setSupportMultipleWindows(true)
                         mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                         cacheMode = WebSettings.LOAD_DEFAULT
-                        // Tuyệt đối không chặn ảnh/CSS khi Cloudflare Turnstile chưa xác thực xong
+                        // Giữ bật ảnh & tài nguyên trình phát để Turnstile và nút Play hoạt động trọn vẹn
                         blockNetworkImage = false
                         loadsImagesAutomatically = true
                     }
@@ -1413,6 +1426,22 @@ class VidSrcFyiProvider : MainAPI() {
                                     val u = msg.removePrefix("HOOK_SUB_URL:").trim()
                                     if (u.startsWith("http") && !u.contains("thumbnails.vtt", true)) capturedSubs.add(u)
                                 }
+                                msg.startsWith("AUTO_TAP:") -> {
+                                    val coords = msg.removePrefix("AUTO_TAP:").split(",")
+                                    val tx = coords.getOrNull(0)?.toFloatOrNull()
+                                    val ty = coords.getOrNull(1)?.toFloatOrNull()
+                                    handler.post {
+                                        val now = SystemClock.uptimeMillis()
+                                        if (turnstilePassed.get() && !finished.get() && autoTapCount < 5 && now - lastAutoTapAt > 3000L && tx != null && ty != null) {
+                                            lastAutoTapAt = now
+                                            autoTapCount++
+                                            val cx = tx.coerceIn(16f, (w - 16).toFloat())
+                                            val cy = ty.coerceIn(16f, (h - 16).toFloat())
+                                            wv.dispatchTouchEvent(MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, cx, cy, 0))
+                                            wv.dispatchTouchEvent(MotionEvent.obtain(now, now + 60, MotionEvent.ACTION_UP, cx, cy, 0))
+                                        }
+                                    }
+                                }
                                 msg == "TURNSTILE_DETECTED" -> {
                                     handler.post {
                                         if (turnstilePassed.compareAndSet(true, false)) {
@@ -1455,11 +1484,12 @@ class VidSrcFyiProvider : MainAPI() {
                                         if (turnstilePassed.compareAndSet(false, true)) {
                                             lastSolvedWebUa = nativeWebUa
                                             runCatching { CookieManager.getInstance().flush() }
-                                            wv.settings.blockNetworkImage = true
                                             injectPlayerHooks(wv)
                                             ClipboardLogger.logAndCopy("WEBVIEW/CF_OK", "Đã vào player VidSrc.fyi! Đang bắt luồng phát...")
+                                        } else {
+                                            injectPlayerHooks(wv)
                                         }
-                                        statusBanner.text = "Đã qua Cloudflare — đang dò luồng phát..."
+                                        statusBanner.text = "Đã qua Cloudflare — đang bấm phát & dò luồng..."
                                         if (tvCursor.visibility != View.GONE) tvCursor.visibility = View.GONE
                                     }
                                 }
@@ -1501,8 +1531,14 @@ class VidSrcFyiProvider : MainAPI() {
                                 return null
                             }
 
-                            if (!junkRegex.containsMatchIn(u) && seenRequests.size < 100) {
-                                seenRequests.add(u.take(200))
+                            if (blockedWebViewDomains.any { u.contains(it, ignoreCase = true) }) {
+                                return if (turnstilePassed.get()) {
+                                    WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                } else null
+                            }
+
+                            if (!staticNoiseRegex.containsMatchIn(u) && seenRequests.size < 100) {
+                                seenRequests.add(u.take(220))
                             }
 
                             if (subRegex.containsMatchIn(u) && !u.contains("thumbnails.vtt", ignoreCase = true)) {
@@ -1515,14 +1551,16 @@ class VidSrcFyiProvider : MainAPI() {
                                 return null
                             }
 
-                            if (!turnstilePassed.get()) return null
+                            if (turnstilePassed.get() &&
+                                u.startsWith("http") &&
+                                !staticNoiseRegex.containsMatchIn(u) &&
+                                !u.contains("/embed/iframe_player/") &&
+                                candidateReqs.size < 40
+                            ) {
+                                val reqHdrs = request.requestHeaders ?: emptyMap()
+                                candidateReqs[u] = reqHdrs
+                            }
 
-                            if (blockedWebViewDomains.any { u.contains(it, ignoreCase = true) }) {
-                                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-                            }
-                            if (junkRegex.containsMatchIn(u) && !u.contains(".m3u8", true)) {
-                                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-                            }
                             return null
                         }
 
@@ -1531,7 +1569,9 @@ class VidSrcFyiProvider : MainAPI() {
                             request: WebResourceRequest?
                         ): Boolean {
                             val u = request?.url?.toString() ?: return false
+                            if (!u.startsWith("http", ignoreCase = true)) return true
                             if (blockedWebViewDomains.any { u.contains(it, ignoreCase = true) }) return true
+                            if (request?.isForMainFrame != true) return false
                             val allow = (pageHost.isNotBlank() && u.contains(pageHost)) ||
                                 u.contains("vidsrc.sh") ||
                                 u.contains("vidsrc.fyi") ||
@@ -1580,14 +1620,20 @@ class VidSrcFyiProvider : MainAPI() {
                                     "  if(/Verification failed|Failure!|thất bại/i.test(txt)){console.log('TURNSTILE_FAILED');}else{console.log('TURNSTILE_DETECTED');}" +
                                     "  return;" +
                                     "}" +
-                                    "var hasPlayerDom=!!document.querySelector('#bigPlay,video,.jw-video,.jw-icon-display,.plyr,.vjs-tech,[data-id],[data-hash],iframe:not([src*=\"challenges.cloudflare.com\"])');" +
+                                    "var hasPlayerDom=!!document.querySelector('#bigPlay,video,.jw-video,.jw-icon-display,.plyr,.vjs-tech,button[class*=\"play\"],iframe:not([src*=\"challenges.cloudflare.com\"])');" +
                                     "if(u.indexOf('http')!==0||ready!=='complete'||!hasPlayerDom){return;}" +
                                     "console.log('TURNSTILE_CLEARED');" +
-                                    "function fire(el){if(!el)return;try{el.click();}catch(e){}}" +
-                                    "fire(document.getElementById('bigPlay'));" +
-                                    "fire(document.querySelector('.jw-icon-display,.jw-display-icon-container,.jw-bigplay,[aria-label=Play],.plyr__control--overlaid,.vjs-big-play-button'));" +
-                                    "var trs=document.querySelectorAll('track');for(var i=0;i<trs.length;i++){var ts=trs[i].src||'';if(ts.indexOf('http')===0)console.log('HOOK_SUB_URL:'+ts);}" +
-                                    "var v=document.querySelector('video');if(v){v.muted=true;var src=v.currentSrc||v.src;if(src&&src.indexOf('http')===0)console.log('HOOK_VIDEO_URL:'+src);var p=v.play();if(p&&p.catch)p.catch(function(){});}" +
+                                    "var dpr=window.devicePixelRatio||1;" +
+                                    "var tapSent=false;" +
+                                    "function scanDoc(d,ox,oy){" +
+                                    "  if(!d)return;" +
+                                    "  var btn=d.getElementById('bigPlay')||d.querySelector('.jw-icon-display,.jw-display-icon-container,.jw-bigplay,[aria-label=Play],.plyr__control--overlaid,.vjs-big-play-button,button[class*=\"play\"]');" +
+                                    "  if(btn){try{btn.click();}catch(e){} if(!tapSent){var r=btn.getBoundingClientRect();if(r&&r.width>0&&r.height>0){tapSent=true;console.log('AUTO_TAP:'+Math.round((ox+r.left+r.width/2)*dpr)+','+Math.round((oy+r.top+r.height/2)*dpr));}}}" +
+                                    "  var trs=d.querySelectorAll('track');for(var i=0;i<trs.length;i++){var ts=trs[i].src||'';if(ts.indexOf('http')===0)console.log('HOOK_SUB_URL:'+ts);}" +
+                                    "  var vs=d.querySelectorAll('video,source');for(var k=0;k<vs.length;k++){var v=vs[k];try{if(v.tagName==='VIDEO'){v.muted=true;var p=v.play();if(p&&p.catch)p.catch(function(){});}}catch(e){}var src=v.currentSrc||v.src||'';if(src&&src.indexOf('http')===0&&src.indexOf('blob:')!==0)console.log('HOOK_VIDEO_URL:'+src);}" +
+                                    "  var ifs=d.querySelectorAll('iframe');for(var j=0;j<ifs.length;j++){var fr=ifs[j];var r2=fr.getBoundingClientRect();try{if(fr.contentDocument)scanDoc(fr.contentDocument,ox+r2.left,oy+r2.top);}catch(e){}if(!tapSent&&r2&&r2.width>40&&r2.height>40){tapSent=true;console.log('AUTO_TAP:'+Math.round((ox+r2.left+r2.width/2)*dpr)+','+Math.round((oy+r2.top+r2.height/2)*dpr));}}" +
+                                    "}" +
+                                    "scanDoc(document,0,0);" +
                                     "})()",
                                     null
                                 )
@@ -1597,7 +1643,19 @@ class VidSrcFyiProvider : MainAPI() {
                     }
 
                     handler.postDelayed(autoStep, 1800L)
-                    handler.postDelayed({ finish(null) }, 65_000L)
+                    handler.postDelayed({
+                        val best = synchronized(candidateReqs) { candidateReqs.entries.toList() }
+                            .firstOrNull { (cu, _) ->
+                                cu.contains("hls", true) || cu.contains("m3u8", true) ||
+                                    cu.contains("manifest", true) || cu.contains("master", true) ||
+                                    cu.contains("playlist", true) || cu.contains("mpd", true)
+                            }
+                        if (best != null) {
+                            reportCapture(best.key, best.value)
+                        } else {
+                            finish(null)
+                        }
+                    }, 45_000L)
                     wv.loadUrl(pageUrl, mapOf("Referer" to referer))
                 } catch (e: Exception) {
                     ClipboardLogger.logAndCopy("Sniff Exception", e.stackTraceToString().take(800))
@@ -1685,7 +1743,8 @@ class VidSrcFyiProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        ClipboardLogger.reset("=== VidSrc.fyi loadLinks: $data ===")
+        ClipboardLogger.reset()
+        ClipboardLogger.logAndCopy("START", "=== VidSrc.fyi loadLinks: $data ===")
         val subPool = Executors.newFixedThreadPool(3)
 
         return try {
@@ -1808,7 +1867,12 @@ class VidSrcFyiProvider : MainAPI() {
                         val seenReqs = mutableListOf<String>()
                         val sniffed = sniffStream(targetUrl, innerEmbed, seenReqs)
                         if (sniffed == null) {
-                            ClipboardLogger.logAndCopy("Attempt $attempt Miss", "Không bắt được luồng (${seenReqs.size} reqs)")
+                            val reqSample = seenReqs
+                                .filter { !it.contains("challenges.cloudflare") && !it.contains("cloudflareinsights") }
+                                .distinct()
+                                .take(8)
+                                .joinToString(" | ") { it.substringAfter("://").take(70) }
+                            ClipboardLogger.logAndCopy("Attempt $attempt Miss", "Không bắt được luồng (${seenReqs.size} reqs): $reqSample")
                             continue
                         }
                         sniffedSubs.addAll(sniffed.subs)
