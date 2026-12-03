@@ -195,9 +195,52 @@ private object VidSrcFyiLocalProxy {
             size > 28
     }
     private val loggedErrKeys = Collections.synchronizedSet(LinkedHashSet<String>())
+    private val originTokens = ConcurrentHashMap<String, Pair<String, String>>()
+    @Volatile private var lastTokenEntry: Pair<String, String>? = null
 
     fun clearRuntimeLogs() {
         loggedErrKeys.clear()
+        originTokens.clear()
+        lastTokenEntry = null
+    }
+
+    private fun originOf(url: String): String =
+        Regex("""^(https?://[^/?#]+)""", RegexOption.IGNORE_CASE).find(url)?.groupValues?.getOrNull(1)?.lowercase() ?: ""
+
+    fun registerToken(origin: String, name: String, value: String) {
+        val o = originOf(origin)
+        val n = name.trim().ifBlank { "token" }
+        val v = value.trim()
+        if (o.isBlank() || v.isBlank()) return
+        val pair = n to v
+        originTokens[o] = pair
+        lastTokenEntry = pair
+    }
+
+    fun extractAndRegisterToken(url: String) {
+        val o = originOf(url)
+        if (o.isBlank()) return
+        val q = url.substringAfter('?', "").substringBefore('#')
+        if (q.isBlank()) return
+        for (kv in q.split('&')) {
+            val k = kv.substringBefore('=')
+            if (k == "token" || k == "cast_token") {
+                val v = runCatching { URLDecoder.decode(kv.substringAfter('=', ""), "UTF-8") }.getOrDefault("")
+                if (v.isNotBlank()) registerToken(o, k, v)
+            }
+        }
+    }
+
+    fun stampToken(url: String, forceFallback: Boolean = false): String {
+        val fragIdx = url.indexOf('#')
+        val baseUrl = if (fragIdx >= 0) url.substring(0, fragIdx) else url
+        val frag = if (fragIdx >= 0) url.substring(fragIdx) else ""
+        if (!baseUrl.startsWith("http", ignoreCase = true)) return url
+        if (Regex("""(?:^|[?&])(?:token|cast_token)=[^&]+""").containsMatchIn(baseUrl)) return url
+        val o = originOf(baseUrl)
+        val tok = (originTokens[o] ?: if (forceFallback) lastTokenEntry else null) ?: return url
+        val sep = if (baseUrl.contains('?')) "&" else "?"
+        return baseUrl + sep + tok.first + "=" + URLEncoder.encode(tok.second, "UTF-8") + frag
     }
 
     fun seedPlaylist(requestUrl: String, finalUrl: String, bytes: ByteArray) {
@@ -206,11 +249,17 @@ private object VidSrcFyiLocalProxy {
         if (!txt.startsWith("#EXTM3U")) return
         val isStaticOrVod = txt.contains("#EXT-X-STREAM-INF", true) || txt.contains("#EXT-X-ENDLIST", true)
         val ttl = if (isStaticOrVod) VOD_PLAYLIST_CACHE_TTL_MS else PLAYLIST_CACHE_TTL_MS
-        val entry = CachedPlaylist(System.currentTimeMillis(), ttl, finalUrl, bytes)
+        val stampedReq = stampToken(requestUrl)
+        val stampedFinal = if (finalUrl.isNotBlank()) stampToken(finalUrl) else ""
+        val entry = CachedPlaylist(System.currentTimeMillis(), ttl, finalUrl.ifBlank { requestUrl }, bytes)
         synchronized(playlistCache) {
             playlistCache[requestUrl] = entry
+            if (stampedReq != requestUrl) playlistCache[stampedReq] = entry
             if (finalUrl.isNotBlank() && finalUrl != requestUrl) {
                 playlistCache[finalUrl] = entry
+            }
+            if (stampedFinal.isNotBlank() && stampedFinal != finalUrl && stampedFinal != requestUrl) {
+                playlistCache[stampedFinal] = entry
             }
         }
     }
@@ -303,7 +352,7 @@ private object VidSrcFyiLocalProxy {
                 val isMediaPl = l.startsWith("#EXT-X-MEDIA", true) || l.startsWith("#EXT-X-I-FRAME-STREAM-INF", true)
                 val isRawBin = l.startsWith("#EXT-X-KEY", true) || l.startsWith("#EXT-X-MAP", true)
                 val rewrittenLine = Regex("URI=[\"']([^\"']+)[\"']").replace(l) { m ->
-                    val target = abs(base, m.groupValues[1])
+                    val target = stampToken(abs(base, m.groupValues[1]))
                     val pl = if (isRawBin) false else (isMediaPl || isPlaylistUrl(target))
                     "URI=\"" + wrap(target, pl, ref, hk, raw = isRawBin) + "\""
                 }
@@ -316,7 +365,7 @@ private object VidSrcFyiLocalProxy {
                     nextIsPlaylist = false
                 }
             } else {
-                val target = abs(base, l.trim())
+                val target = stampToken(abs(base, l.trim()))
                 val pl = if (nextIsSegment) target.contains(".m3u8", true) else (nextIsPlaylist || isPlaylistUrl(target))
                 nextIsPlaylist = false
                 nextIsSegment = false
@@ -373,9 +422,16 @@ private object VidSrcFyiLocalProxy {
         val targetOrigin = Regex("""^(https?://[^/]+)""").find(url)?.groupValues?.getOrNull(1)?.let { "$it/" }
         val effUa = headers["User-Agent"]?.takeIf { it.isNotBlank() } ?: ua.ifBlank { desktopUa }
         val effRef = headers["Referer"]?.takeIf { it.startsWith("http") }
+        val refOrigin = effRef?.let { Regex("""^(https?://[^/]+)""").find(it)?.groupValues?.getOrNull(1) }
 
-        val headerSets = ArrayList<Map<String, String>>(6).apply {
+        val headerSets = ArrayList<Map<String, String>>(7).apply {
             add(headers)
+            if (refOrigin != null) {
+                val originOnlyRef = "$refOrigin/"
+                if (originOnlyRef != effRef) {
+                    add(mapOf("User-Agent" to effUa, "Referer" to originOnlyRef, "Origin" to refOrigin))
+                }
+            }
             val noOrigin = LinkedHashMap<String, String>().apply {
                 put("User-Agent", effUa)
                 if (effRef != null) put("Referer", effRef)
@@ -391,23 +447,33 @@ private object VidSrcFyiLocalProxy {
             }
         }
 
+        val candidateUrls = ArrayList<String>(2).apply {
+            val stamped = stampToken(url)
+            add(stamped)
+            val fallbackStamped = stampToken(stamped, forceFallback = true)
+            if (fallbackStamped != stamped) add(fallbackStamped)
+        }
+
         var lastResp: okhttp3.Response? = null
         val retryableCodes = setOf(400, 401, 403, 406)
-        for (hdrSet in headerSets) {
-            for (client in activeClients) {
-                lastResp?.close()
-                lastResp = null
-                val resp = runCatching {
-                    val rb = Request.Builder().url(url)
-                    if (method == "HEAD") rb.head() else rb.get()
-                    hdrSet.forEach { (k, v) -> if (v.isNotBlank()) rb.header(k, v) }
-                    client.newCall(rb.build()).execute()
-                }.getOrNull()
-                if (resp != null) {
-                    if (resp.code in 200..399) return resp
-                    lastResp = resp
-                    if (resp.code !in retryableCodes) break
+        for (reqUrl in candidateUrls) {
+            for (hdrSet in headerSets) {
+                for (client in activeClients) {
+                    lastResp?.close()
+                    lastResp = null
+                    val resp = runCatching {
+                        val rb = Request.Builder().url(reqUrl)
+                        if (method == "HEAD") rb.head() else rb.get()
+                        hdrSet.forEach { (k, v) -> if (v.isNotBlank()) rb.header(k, v) }
+                        client.newCall(rb.build()).execute()
+                    }.getOrNull()
+                    if (resp != null) {
+                        if (resp.code in 200..399) return resp
+                        lastResp = resp
+                        if (resp.code !in retryableCodes) break
+                    }
                 }
+                if (lastResp != null && lastResp.code !in retryableCodes) break
             }
             if (lastResp != null && lastResp.code !in retryableCodes) break
         }
@@ -444,16 +510,17 @@ private object VidSrcFyiLocalProxy {
             val hk = p["hk"].orEmpty()
             val isRawBin = p["raw"] == "1"
             val stored = if (hk.isNotBlank()) synchronized(headerStore) { headerStore[hk] } else null
-            val target = p["u"]?.takeIf { it.startsWith("http") } ?: run {
+            val rawTarget = p["u"]?.takeIf { it.startsWith("http") } ?: run {
                 logProxyFail("BAD_URL", 400, raw)
                 out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 out.flush()
                 return
             }
+            val target = stampToken(rawTarget)
 
             val isLikelyPlaylist = raw.startsWith("/p.m3u8")
             if (isLikelyPlaylist) {
-                val cached = synchronized(playlistCache) { playlistCache[target] }
+                val cached = synchronized(playlistCache) { playlistCache[target] ?: playlistCache[rawTarget] }
                 if (cached != null && System.currentTimeMillis() - cached.ts < cached.ttlMs) {
                     val txt = String(cached.bytes, Charsets.UTF_8)
                     val body = rewrite(txt, cached.finalUrl, ref, hk).toByteArray(Charsets.UTF_8)
@@ -1545,7 +1612,8 @@ class VidSrcFyiProvider : MainAPI() {
         val url: String,
         val reqHeaders: Map<String, String>,
         val userAgent: String,
-        val subs: List<String>
+        val subs: List<String>,
+        val tokens: Map<String, Pair<String, String>> = emptyMap()
     )
 
     private fun resolveAppContext(): Context? {
@@ -1627,6 +1695,7 @@ class VidSrcFyiProvider : MainAPI() {
                     var lastAutoTapAt = 0L
                     var currentPageUrl = pageUrl
                     val capturedSubs = Collections.synchronizedSet(LinkedHashSet<String>())
+                    val capturedTokens = Collections.synchronizedMap(LinkedHashMap<String, Pair<String, String>>())
                     val candidateReqs = Collections.synchronizedMap(LinkedHashMap<String, Map<String, String>>())
                     val popups = Collections.synchronizedList(ArrayList<WebView>())
                     val pageHost = Regex("""^https?://([^/]+)""").find(pageUrl)?.groupValues?.getOrNull(1) ?: ""
@@ -1705,7 +1774,7 @@ class VidSrcFyiProvider : MainAPI() {
                     topBar.addView(closeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = 8 })
 
                     val streamRegex = Regex(
-                        """\.(?:m3u8|mpd)(?:[?#]|$)|\.mp4(?:[?#]|$)|(?:master|playlist|index|manifest|chunklist)\.(?:txt|m3u8?|mpd)(?:[?#]|$)|/hls/.*\.(?:m3u8?|txt|png|jpg|webp|bin)(?:[?#]|$)|mime=(?:application/vnd\.apple\.mpegurl|video/)""",
+                        """\.(?:m3u8|mpd)(?:[?#]|$)|\.mp4(?:[?#]|$)|(?:master|playlist|index|manifest|chunklist)\.(?:txt|m3u8?|mpd)(?:[?#]|$)|/hls/.*\.(?:m3u8?|txt|png|jpg|webp|bin)(?:[?#]|$)|/pl/[A-Za-z0-9_-]{40,160}.*(?:token|cast_token)=|mime=(?:application/vnd\.apple\.mpegurl|video/)""",
                         RegexOption.IGNORE_CASE
                     )
                     val subRegex = Regex("""\.(vtt|srt)(\?|$)""", RegexOption.IGNORE_CASE)
@@ -1715,12 +1784,13 @@ class VidSrcFyiProvider : MainAPI() {
                     CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
 
                     fun injectPlayerHooks(view: WebView?) {
-                        if (!turnstilePassed.get() || finished.get()) return
+                        if (finished.get()) return
                         hooksInjected = true
                         val hookJs = "(function(){" +
                             "var re=/(\\.m3u8|\\.mpd|\\.mp4(\\?|$)|(?:master|playlist|index|manifest|chunklist)\\.(?:txt|m3u8?|mpd))/i;" +
                             "var urlInBody=/https?:\\/\\/[^\\x22'\\s<>\\\\]+?(?:\\.m3u8|\\.mpd|master\\.txt|playlist\\.txt|index\\.txt)(?:[^\\x22'\\s<>\\\\]*)?/i;" +
-                            "function scanText(u,t){if(!t)return;var tr=String(t).trimStart();if(tr.indexOf('#EXTM3U')===0||tr.indexOf('<MPD')===0){if(u&&u.indexOf('http')===0)console.log('HOOK_VIDEO_URL:'+u);return;}var m=urlInBody.exec(t);if(m&&m[0]){console.log('HOOK_VIDEO_URL:'+m[0].split('\\/').join('/'));}}" +
+                            "function parseTok(t){if(!t)return '';var s=String(t).trim();if(s.charAt(0)==='{'||s.charAt(0)==='['){try{var j=JSON.parse(s);if(typeof j==='string')return j;if(j&&typeof j==='object')return j.token||j.data||j.string||j.result||'';}catch(e){}}return s;}" +
+                            "function scanText(u,t){if(!t)return;if(u&&/\\/generate(?:_cast)?\\.php/i.test(u)){var tk=parseTok(t);if(tk&&tk.length>=8&&tk.indexOf('<')<0){var mo=/^(https?:\\/\\/[^\\/]+)/i.exec(u);if(mo)console.log('HOOK_STREAM_TOKEN:'+mo[1]+'|'+(u.indexOf('generate_cast')>-1?'cast_token':'token')+'|'+tk);}}var tr=String(t).trimStart();if(tr.indexOf('#EXTM3U')===0||tr.indexOf('<MPD')===0){if(u&&u.indexOf('http')===0)console.log('HOOK_VIDEO_URL:'+u);return;}var m=urlInBody.exec(t);if(m&&m[0]){console.log('HOOK_VIDEO_URL:'+m[0].split('\\/').join('/'));}}" +
                             "function hookWin(w){if(!w||w.__csVidFyiHooked)return;w.__csVidFyiHooked=true;" +
                             "try{w.open=function(){return {closed:false,focus:function(){},close:function(){},blur:function(){}}};}catch(e){}" +
                             "try{var of=w.fetch;if(of){w.fetch=function(u,o){var s=(typeof u==='string')?u:(u&&u.url||'');try{if(re.test(s))console.log('HOOK_VIDEO_URL:'+s);}catch(e){}return of.apply(this,arguments).then(function(r){try{if(r&&r.clone){var ru=r.url||s;r.clone().text().then(function(txt){scanText(ru,txt.slice(0,16384));}).catch(function(){});}}catch(e){}return r;});};}}catch(e){}" +
@@ -1739,7 +1809,13 @@ class VidSrcFyiProvider : MainAPI() {
                         if (!clean.startsWith("http")) return
                         if (clean.contains("/embed/iframe_player/")) return
                         lastSolvedWebUa = nativeWebUa
-                        val hit = SniffResult(clean, reqHdrs, nativeWebUa, synchronized(capturedSubs) { capturedSubs.toList() })
+                        val hit = SniffResult(
+                            clean,
+                            reqHdrs,
+                            nativeWebUa,
+                            synchronized(capturedSubs) { capturedSubs.toList() },
+                            synchronized(capturedTokens) { capturedTokens.toMap() }
+                        )
                         finish(hit)
                     }
 
@@ -1825,9 +1901,21 @@ class VidSrcFyiProvider : MainAPI() {
                         override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                             val msg = consoleMessage?.message() ?: return true
                             when {
+                                msg.startsWith("HOOK_STREAM_TOKEN:") -> {
+                                    val parts = msg.removePrefix("HOOK_STREAM_TOKEN:").split("|", limit = 3)
+                                    val tokOrig = parts.getOrNull(0)?.trim().orEmpty()
+                                    val tokName = parts.getOrNull(1)?.trim().orEmpty().ifBlank { "token" }
+                                    val tokVal = parts.getOrNull(2)?.trim().orEmpty()
+                                    if (tokOrig.startsWith("http") && tokVal.isNotBlank()) {
+                                        capturedTokens[tokOrig.lowercase()] = tokName to tokVal
+                                    }
+                                }
                                 msg.startsWith("HOOK_VIDEO_URL:") -> {
                                     val u = msg.removePrefix("HOOK_VIDEO_URL:").trim()
-                                    handler.post { reportCapture(u, mapOf("Referer" to currentPageUrl)) }
+                                    val pageOrig = Regex("""^(https?://[^/]+)""").find(currentPageUrl)?.groupValues?.getOrNull(1)
+                                    val bestHdrs = synchronized(candidateReqs) { candidateReqs[u] }
+                                        ?: mapOf("Referer" to (pageOrig?.let { "$it/" } ?: currentPageUrl))
+                                    handler.post { reportCapture(u, bestHdrs) }
                                 }
                                 msg.startsWith("HOOK_SUB_URL:") -> {
                                     val u = msg.removePrefix("HOOK_SUB_URL:").trim()
@@ -1908,12 +1996,15 @@ class VidSrcFyiProvider : MainAPI() {
                     wv.webViewClient = object : WebViewClient() {
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             if (url != null) currentPageUrl = url
+                            if (url != null && !url.contains("challenges.cloudflare.com", true)) {
+                                injectPlayerHooks(view)
+                            }
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
                             if (url != null) currentPageUrl = url
                             if (url != null && url.contains("challenges.cloudflare.com", true)) return
-                            if (turnstilePassed.get()) injectPlayerHooks(view)
+                            injectPlayerHooks(view)
                         }
 
                         override fun shouldInterceptRequest(
@@ -1958,8 +2049,7 @@ class VidSrcFyiProvider : MainAPI() {
                                 return null
                             }
 
-                            if (turnstilePassed.get() &&
-                                u.startsWith("http") &&
+                            if (u.startsWith("http") &&
                                 !staticNoiseRegex.containsMatchIn(u) &&
                                 !u.contains("/embed/iframe_player/") &&
                                 candidateReqs.size < 40
@@ -2142,7 +2232,7 @@ class VidSrcFyiProvider : MainAPI() {
                     val rawBytes = if (ct.contains("video/") || rawUrl.contains(".mp4", ignoreCase = true)) {
                         runCatching { resp.peekBody(32_768).bytes() }.getOrDefault(ByteArray(0))
                     } else {
-                        resp.body?.byteStream()?.use { readBoundedPrefix(it, 262_144) } ?: ByteArray(0)
+                        resp.body?.byteStream()?.use { readBoundedPrefix(it, 524_288) } ?: ByteArray(0)
                     }
                     val snippet = String(rawBytes, 0, minOf(rawBytes.size, 65_536), Charsets.UTF_8)
                     val trim = snippet.removePrefix("\uFEFF").trimStart()
@@ -2304,6 +2394,7 @@ class VidSrcFyiProvider : MainAPI() {
                     var capturedUrl: String? = null
                     var capturedHdrs: Map<String, String> = emptyMap()
                     var capturedUa = probeUa
+                    var capturedTokens: Map<String, Pair<String, String>> = emptyMap()
 
                     val directBody = if (targetUrl != innerEmbed) {
                         httpSync(targetUrl, mapOf("User-Agent" to probeUa, "Referer" to innerEmbed, "Cookie" to buildCookieFor(targetUrl, innerEmbed)))?.third.orEmpty()
@@ -2332,9 +2423,20 @@ class VidSrcFyiProvider : MainAPI() {
                         capturedUrl = sniffed.url
                         capturedHdrs = sniffed.reqHeaders
                         capturedUa = sniffed.userAgent
+                        capturedTokens = sniffed.tokens
                     }
 
-                    val streamUrl = capturedUrl ?: continue
+                    // Đăng ký token (như /generate.php -> ?token=...) trước khi probe & proxy
+                    VidSrcFyiLocalProxy.clients = httpClients
+                    VidSrcFyiLocalProxy.ua = capturedUa
+                    VidSrcFyiLocalProxy.desktopUa = ua
+                    VidSrcFyiLocalProxy.clearRuntimeLogs()
+                    capturedTokens.forEach { (tokOrig, tokPair) ->
+                        VidSrcFyiLocalProxy.registerToken(tokOrig, tokPair.first, tokPair.second)
+                    }
+                    capturedUrl?.let { VidSrcFyiLocalProxy.extractAndRegisterToken(it) }
+                    val streamUrl = capturedUrl?.let { VidSrcFyiLocalProxy.stampToken(it) } ?: continue
+
                     val origin = Regex("""^(https?://[^/]+)""").find(innerEmbed)?.groupValues?.getOrNull(1)
                         ?: "https://stellarconductornexus.com"
                     val capRef = capturedHdrs.entries.firstOrNull { it.key.equals("Referer", true) }?.value
@@ -2366,12 +2468,9 @@ class VidSrcFyiProvider : MainAPI() {
 
                     if (!seenStreamUrls.add(streamUrl)) continue
 
-                    // Khởi tạo VidSrcFyiLocalProxy (127.0.0.1) để mọi M3U8/MP4 qua OkHttp + DoH DNS + TLS Android 7 + tước header PNG giả
-                    VidSrcFyiLocalProxy.clients = httpClients
-                    VidSrcFyiLocalProxy.ua = capturedUa
-                    VidSrcFyiLocalProxy.desktopUa = ua
+                    // Bảo đảm đăng ký token cả trên probe.finalUrl sau redirect và cache playlist master
+                    VidSrcFyiLocalProxy.extractAndRegisterToken(probe.finalUrl)
                     VidSrcFyiLocalProxy.defaultReferer = capRef
-                    VidSrcFyiLocalProxy.clearRuntimeLogs()
                     if (detectedType == ExtractorLinkType.M3U8 && probe.rawBytes.isNotEmpty()) {
                         VidSrcFyiLocalProxy.seedPlaylist(streamUrl, probe.finalUrl, probe.rawBytes)
                     }
@@ -2411,7 +2510,7 @@ class VidSrcFyiProvider : MainAPI() {
                                     if (!lines[i].startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) continue
                                     val uri = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.trim() ?: continue
                                     val height = Regex("""RESOLUTION=\d+x(\d+)""").find(lines[i])?.groupValues?.get(1)?.toIntOrNull()
-                                    val varUrl = absUrl(probe.finalUrl, uri)
+                                    val varUrl = VidSrcFyiLocalProxy.stampToken(absUrl(probe.finalUrl, uri))
                                     variantTargets.add(height to varUrl)
                                 }
                                 // Nạp sẵn variant playlist vào cache 127.0.0.1 phòng trường hợp token ngắn hạn hoặc chỉ dùng 1 lần
