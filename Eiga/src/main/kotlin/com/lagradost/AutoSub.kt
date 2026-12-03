@@ -35,12 +35,36 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object AutoSub {
     /** Dan Groq API key vao day (dung dua key len repo cong khai, Groq se tu thu hoi). */
-    const val GROQ_API_KEY = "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"
+    const val GROQ_API_KEY = "YOUR_GROQ_API_KEY"
     /** true = luon tao phu de AI, ke ca khi OpenSubtitles/SubDL da co. */
     const val ALWAYS_GENERATE = false
 
     private const val STT_MODEL = "whisper-large-v3-turbo"
-    private const val LLM_MODEL = "llama-3.3-70b-versatile"
+    private val LLM_PREFERRED = listOf(
+        "llama-3.3-70b-versatile", "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3-32b",
+        "meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.1-8b-instant"
+    )
+    private val llmFailed = HashSet<String>()
+    @Volatile private var llmModel: String? = null
+
+    /** Hoi Groq xem tai khoan co model chat nao, chon model phu hop nhat. */
+    private suspend fun pickModel(): String? {
+        llmModel?.let { return it }
+        try {
+            val r = app.get("https://api.groq.com/openai/v1/models", headers = mapOf("Authorization" to "Bearer $GROQ_API_KEY"), timeout = 30)
+            val ids = Regex(""""id"\s*:\s*"([^"]+)"""").findAll(r.text).map { it.groupValues[1] }.toList()
+            ClipboardLogger.log("AutoSub", "models: ${ids.joinToString(",")}")
+            val bad = Regex("whisper|guard|tts|orpheus|playai|allam|safeguard|embed", RegexOption.IGNORE_CASE)
+            val ok = ids.filter { it !in llmFailed && !bad.containsMatchIn(it) }
+            val m = LLM_PREFERRED.firstOrNull { it in ok } ?: ok.firstOrNull()
+            llmModel = m
+            ClipboardLogger.log("AutoSub", "model dich: $m")
+            return m
+        } catch (t: Throwable) {
+            ClipboardLogger.log("AutoSub", "lay danh sach model loi: $t")
+            return null
+        }
+    }
     private const val CHUNK_SECONDS = 480.0
     private val TARGETS = listOf("vi" to "Vietnamese", "en" to "English")
 
@@ -51,7 +75,16 @@ object AutoSub {
 
     fun enabled() = !GROQ_API_KEY.startsWith("YOUR_")
 
-    private fun dir(ctx: Context, key: String) = File(ctx.filesDir, "eiga_subs/$key").apply { mkdirs() }
+    private fun dir(ctx: Context, key: String): File {
+        val d = File(ctx.filesDir, "eiga_subs/$key").apply { mkdirs() }
+        val ver = File(d, "ver")
+        if (!ver.exists() || ver.readText() != "2") {
+            // ban cu co the chua ban dich hong: giu lai phan nhan dang (c*.tsv), xoa phan con lai
+            d.listFiles()?.forEach { f -> if (!f.name.endsWith(".tsv") && f.name != "ver") f.delete() }
+            ver.writeText("2")
+        }
+        return d
+    }
     fun isDone(ctx: Context, key: String) = File(dir(ctx, key), "done").exists()
     fun wasStarted(ctx: Context, key: String) = File(dir(ctx, key), "started").exists()
 
@@ -128,10 +161,14 @@ object AutoSub {
             }
             val (lang, lines) = readTsv(tsv)
             for ((code, name) in TARGETS) {
-                val f = File(d, "c$ci.$code.txt")
+                val f = File(d, "c$ci.$code.tr")
                 if (f.exists() || lines.isEmpty()) continue
                 if (lang.startsWith(name.lowercase())) { f.writeText(lines.joinToString("\n") { it.text }); continue }
                 val tr = translate(lines.map { it.text }, lang, name)
+                if (tr == null) {
+                    ClipboardLogger.log("AutoSub", "chunk $ci: dich $name loi, dung (lan sau se tiep tuc)")
+                    rebuild(d, chunks.size); ClipboardLogger.copy(false); return
+                }
                 f.writeText(tr.joinToString("\n"))
             }
             rebuild(d, chunks.size)
@@ -168,7 +205,7 @@ object AutoSub {
             if (lang == "unknown") lang = l
             for (ln in lines) { orig.append(srt(idx++, ln.start, ln.end, ln.text)) }
             for ((code, _) in TARGETS) {
-                val f = File(d, "c$ci.$code.txt")
+                val f = File(d, "c$ci.$code.tr")
                 if (!f.exists()) continue
                 val texts = f.readText().split("\n")
                 for ((i, ln) in lines.withIndex()) {
@@ -431,24 +468,32 @@ object AutoSub {
         return (r.language ?: "unknown").lowercase() to out
     }
 
-    private suspend fun translate(lines: List<String>, srcLang: String, target: String): List<String> {
+    private suspend fun translate(lines: List<String>, srcLang: String, target: String): List<String>? {
         val out = ArrayList<String>()
         for (batch in lines.chunked(40)) {
             val prompt = "Translate these numbered subtitle lines from $srcLang to $target. " +
                 "They are dialogue from a film; translate faithfully and naturally, keep each line short. " +
                 "Reply with ONLY the lines in the format N|translation, same numbers, one per line, no commentary.\n\n" +
                 batch.mapIndexed { i, s -> "${i + 1}|$s" }.joinToString("\n")
-            val json = mapOf(
-                "model" to LLM_MODEL, "temperature" to 0.2,
-                "messages" to listOf(mapOf("role" to "user", "content" to prompt))
-            ).toJson()
-            val resp = groqPost("https://api.groq.com/openai/v1/chat/completions", json.toRequestBody("application/json".toMediaType()))
-            val content = try { resp?.let { parseJson<ChatResp>(it).choices?.firstOrNull()?.message?.content } } catch (_: Throwable) { null }
+            var resp: String? = null
+            for (attempt in 0 until 3) {
+                val model = pickModel() ?: return null
+                val json = mapOf(
+                    "model" to model, "temperature" to 0.2,
+                    "messages" to listOf(mapOf("role" to "user", "content" to prompt))
+                ).toJson()
+                resp = groqPost("https://api.groq.com/openai/v1/chat/completions", json.toRequestBody("application/json".toMediaType()))
+                if (resp != null) break
+                llmFailed.add(model); llmModel = null
+            }
+            if (resp == null) return null
+            val content = try { parseJson<ChatResp>(resp).choices?.firstOrNull()?.message?.content } catch (_: Throwable) { null }
             val map = HashMap<Int, String>()
             content?.lines()?.forEach { l ->
                 val m = Regex("""^\s*(\d+)\s*\|\s*(.*)$""").find(l)
                 if (m != null) map[m.groupValues[1].toInt()] = m.groupValues[2].trim()
             }
+            if (map.isEmpty()) return null
             for ((i, s) in batch.withIndex()) out.add((map[i + 1] ?: s).replace('\n', ' '))
             delay(2500)
         }
