@@ -31,20 +31,32 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.Collections
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.regex.Pattern
+import java.util.zip.GZIPInputStream
+import java.util.zip.ZipInputStream
 import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
@@ -56,6 +68,9 @@ private const val TVHAY_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
 private const val ENTRY_SEP = "|||"
 private const val PAIR_SEP = ":::"
+private const val META_PREFIX = "__TVHAY_META__"
+private const val TVHAY_TMDB_BASE_URL = "https://tmdb-proxy.silentmist3590.workers.dev/3"
+private const val TVHAY_TMDB_API_KEY = "c3d997893bf55c01f39f821b53781547"
 
 private object TvHayCrypto {
     private val ORIGIN_PATTERN = Pattern.compile("""^(https?://[^/]+)""", Pattern.CASE_INSENSITIVE)
@@ -440,6 +455,7 @@ private object TvHayLocalProxy {
             buf[3] == 0x47.toByte()
         if (!isPng) return 0
 
+        // Ưu tiên tìm 3 sync byte MPEG-TS (0x47) liên tiếp cách nhau đúng 188 byte
         if (len > 377) {
             val limit = len - 377
             for (i in 8..limit) {
@@ -459,6 +475,7 @@ private object TvHayLocalProxy {
             }
         }
 
+        // Dự phòng: tìm marker IEND + 4 byte CRC và bỏ qua padding 0xFF
         val iendLimit = len - 8
         for (i in 8..iendLimit) {
             if (buf[i] == 0x49.toByte() &&
@@ -695,6 +712,728 @@ private object TvHayLocalProxy {
     }
 }
 
+private data class TvHayMediaMeta(
+    val viTitle: String,
+    val enTitle: String,
+    val year: Int?,
+    val season: Int?,
+    val episode: Int?,
+    val isTv: Boolean,
+    val filmUrl: String
+)
+
+/**
+ * Server HTTP nội bộ 127.0.0.1 (LRU 16 mục) giải nén .zip (SubDL) & .gz (OpenSubtitles) về UTF-8 thuần cho ExoPlayer.
+ */
+private object TvHaySubServer {
+    private const val MAX_CACHE_ITEMS = 16
+    private val lock = Any()
+    private val counter = AtomicInteger(0)
+    private val cache = object : LinkedHashMap<String, Pair<String, ByteArray>>(20, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, ByteArray>>?): Boolean =
+            size > MAX_CACHE_ITEMS
+    }
+
+    @Volatile
+    private var boundPort: Int = -1
+
+    private fun ensureStarted(): Int {
+        if (boundPort > 0) return boundPort
+        synchronized(lock) {
+            if (boundPort > 0) return boundPort
+            val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+            boundPort = server.localPort
+            val worker = Thread {
+                while (true) {
+                    val sock = try { server.accept() } catch (_: Throwable) { break }
+                    handleSocket(sock)
+                }
+            }
+            worker.name = "TvHay-SubServer"
+            worker.isDaemon = true
+            worker.start()
+            return boundPort
+        }
+    }
+
+    private fun handleSocket(sock: Socket) {
+        try {
+            sock.soTimeout = 3000
+            val reader = sock.getInputStream().bufferedReader(Charsets.UTF_8)
+            val reqLine = reader.readLine() ?: return
+            var headerLines = 0
+            while (headerLines < 32) {
+                val h = reader.readLine() ?: break
+                if (h.isEmpty()) break
+                headerLines++
+            }
+            val parts = reqLine.split(' ')
+            val method = parts.getOrNull(0)?.uppercase() ?: "GET"
+            val path = parts.getOrNull(1)?.substringBefore('?') ?: ""
+            val key = path.substringAfterLast('/')
+            val entry = synchronized(lock) { cache[key] }
+
+            val out = sock.getOutputStream()
+            if (entry == null) {
+                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            } else {
+                val (mime, bytes) = entry
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                out.write(hdr.toByteArray(Charsets.US_ASCII))
+                if (method != "HEAD") out.write(bytes)
+            }
+            out.flush()
+        } catch (_: Throwable) {
+        } finally {
+            try { sock.close() } catch (_: Throwable) {}
+        }
+    }
+
+    fun hostSubtitle(ext: String, utf8Bytes: ByteArray): String? {
+        return try {
+            val port = ensureStarted()
+            val cleanExt = ext.lowercase().let { if (it in listOf("srt", "vtt", "ass", "ssa")) it else "srt" }
+            val mime = when (cleanExt) {
+                "vtt" -> "text/vtt; charset=utf-8"
+                "ass", "ssa" -> "text/x-ssa; charset=utf-8"
+                else -> "application/x-subrip; charset=utf-8"
+            }
+            val key = "sub_${counter.incrementAndGet()}.$cleanExt"
+            synchronized(lock) { cache[key] = mime to utf8Bytes }
+            "http://127.0.0.1:$port/sub/$key"
+        } catch (_: Throwable) {
+            null
+        }
+    }
+}
+
+/**
+ * Bộ tìm & giải nén phụ đề song song cho TvHay (OpenSubtitles + SubDL):
+ * - Tự động ánh xạ tên phim (EN/VI + năm) sang TMDB/IMDb ID để truy vấn chính xác.
+ * - 02 Tiếng Việt + 01 Tiếng Anh từ OpenSubtitles (rest.opensubtitles.org + Stremio v3 fallback).
+ * - 02 Tiếng Việt + 01 Tiếng Anh từ SubDL (API + keyless qua subdl.com + giải nén ZIP).
+ * - Tự giải nén .zip / .gz, bỏ qua .rar / .7z để thử bản khác, chuẩn hóa UTF-8 / Windows-1258.
+ */
+private object TvHaySubtitles {
+    private const val SUBDL_API_KEY = ""
+    private const val MAX_ARCHIVE_BYTES = 2_097_152
+    private const val TARGET_OS_VI = 2
+    private const val TARGET_OS_EN = 1
+    private const val TARGET_SD_VI = 2
+    private const val TARGET_SD_EN = 1
+
+    data class SubCandidate(
+        val langCode: String,
+        val label: String,
+        val url: String,
+        val source: String,
+        val score: Int
+    )
+
+    data class ResolvedIds(
+        val imdbId: String?,
+        val tmdbId: String?,
+        val canonicalTitle: String?,
+        val year: Int?
+    )
+
+    private val tmdbHosts = listOf(
+        TVHAY_TMDB_BASE_URL,
+        "https://api.tmdb.org/3",
+        "https://api.themoviedb.org/3"
+    )
+
+    private val resolvedCache = ConcurrentHashMap<String, ResolvedIds>()
+
+    fun cleanTitleAndSeason(raw: String): Pair<String, Int?> {
+        var s = raw.trim()
+        if (s.isEmpty()) return "" to null
+        var season: Int? = null
+        val seasonPatterns = listOf(
+            Regex("""(?i)\b(?:phần|phan|mùa|mua|season|part)\s*(\d+)\b"""),
+            Regex("""(?i)\bS0?(\d+)\b""")
+        )
+        for (p in seasonPatterns) {
+            val m = p.find(s)
+            if (m != null) {
+                season = m.groupValues[1].toIntOrNull()
+                break
+            }
+        }
+        s = s.replace(Regex("""\s*[-–•|]\s*(?:19|20)\d{2}\s*$"""), "")
+            .replace(Regex("""\s*\((?:19|20)\d{2}\)\s*$"""), "")
+            .replace(Regex("""(?i)\s*\((?:phần|phan|mùa|mua|season|part)\s*\d+\)\s*$"""), "")
+            .replace(Regex("""(?i)\s*(?::|-|–)?\s*(?:phần|phan|mùa|mua|season|part)\s*\d+\s*$"""), "")
+            .replace(Regex("""(?i)\s*\b(?:vietsub|thuyết minh|thuyet minh|lồng tiếng|long tieng|full|hd|4k)\b.*$"""), "")
+            .trim()
+            .trimEnd('-', ':', '–', '|')
+            .trim()
+        return s to season
+    }
+
+    fun normalizeLang(raw: String): String {
+        val s = raw.trim().lowercase()
+        return when {
+            s == "vi" || s == "vie" || s.contains("viet") || s.contains("tiếng việt") || s.contains("tieng viet") -> "vi"
+            s == "en" || s == "eng" || s.contains("english") -> "en"
+            else -> s
+        }
+    }
+
+    fun submitAll(
+        pool: ExecutorService,
+        client: OkHttpClient,
+        meta: TvHayMediaMeta
+    ): Future<List<SubCandidate>> {
+        ClipboardLogger.logAndCopy(
+            "SUBS",
+            "Tìm song song 2 VI + 1 EN (OpenSubs & SubDL) | en='${meta.enTitle}' vi='${meta.viTitle}' year=${meta.year ?: "-"} S${meta.season ?: "-"}E${meta.episode ?: "-"}"
+        )
+        return pool.submit(Callable<List<SubCandidate>> {
+            val resolved = resolveTmdbAndImdb(client, meta)
+            val effImdb = resolved.imdbId
+            val effTmdb = resolved.tmdbId
+            val effTitle = resolved.canonicalTitle
+                ?: meta.enTitle.takeIf { it.isNotBlank() }
+                ?: meta.viTitle.takeIf { it.isNotBlank() }
+            val effYear = resolved.year ?: meta.year
+
+            ClipboardLogger.logAndCopy(
+                "SUBS Meta",
+                "imdb=${effImdb ?: "-"} tmdb=${effTmdb ?: "-"} title=${effTitle ?: "-"} year=${effYear ?: "-"}"
+            )
+
+            val futures = listOf(
+                pool.submit(Callable<List<SubCandidate>> {
+                    fromOpenSubtitlesQuota(client, effImdb, effTitle, meta.season, meta.episode, "vie", TARGET_OS_VI)
+                }),
+                pool.submit(Callable<List<SubCandidate>> {
+                    fromOpenSubtitlesQuota(client, effImdb, effTitle, meta.season, meta.episode, "eng", TARGET_OS_EN)
+                }),
+                pool.submit(Callable<List<SubCandidate>> {
+                    fromSubDLQuota(client, effImdb, effTmdb, effTitle, effYear, meta.season, meta.episode, meta.isTv)
+                })
+            )
+
+            val merged = ArrayList<SubCandidate>(8)
+            val deadline = System.currentTimeMillis() + 9_000L
+            for (f in futures) {
+                val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(350L)
+                val list = runCatching { f.get(rem, TimeUnit.MILLISECONDS) }.getOrNull() ?: emptyList()
+                merged.addAll(list)
+            }
+            merged
+                .distinctBy { it.url }
+                .sortedWith(compareBy<SubCandidate> { if (it.langCode == "vi") 0 else 1 }.thenByDescending { it.score })
+        })
+    }
+
+    fun awaitResults(future: Future<List<SubCandidate>>?, timeoutMs: Long = 9_500L): List<SubCandidate> {
+        if (future == null) return emptyList()
+        return runCatching { future.get(timeoutMs, TimeUnit.MILLISECONDS) }.getOrNull() ?: emptyList()
+    }
+
+    private fun httpGetBytes(client: OkHttpClient, url: String, headers: Map<String, String> = emptyMap()): ByteArray? {
+        return runCatching {
+            val rb = Request.Builder().url(url).header("User-Agent", TVHAY_UA)
+            headers.forEach { (k, v) -> rb.header(k, v) }
+            client.newCall(rb.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body ?: return@use null
+                readBoundedBytes(body.byteStream(), MAX_ARCHIVE_BYTES)
+            }
+        }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun httpGetText(client: OkHttpClient, url: String, headers: Map<String, String> = emptyMap()): String? =
+        httpGetBytes(client, url, headers)?.toString(Charsets.UTF_8)
+
+    private fun readBoundedBytes(stream: InputStream, limit: Int): ByteArray {
+        val buf = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        var total = 0
+        while (total < limit) {
+            val n = stream.read(buf, 0, minOf(buf.size, limit - total))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
+    private fun decodeTextBytes(bytes: ByteArray): String {
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        }
+        return try {
+            val dec = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            dec.decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (_: Throwable) {
+            runCatching { String(bytes, Charset.forName("windows-1258")) }.getOrElse { String(bytes, Charsets.UTF_8) }
+        }
+    }
+
+    private fun looksLikeSubtitle(text: String): Boolean {
+        val sample = text.trimStart().take(4096)
+        if (sample.length < 16) return false
+        val low = sample.lowercase()
+        if (low.startsWith("<!doctype") || low.startsWith("<html")) return false
+        return sample.contains("-->") || low.startsWith("webvtt") || low.contains("[events]") || low.contains("dialogue:")
+    }
+
+    private fun detectExt(text: String, fileName: String = ""): String {
+        val lower = fileName.lowercase()
+        val head = text.trimStart()
+        return when {
+            head.startsWith("WEBVTT", true) || lower.endsWith(".vtt") -> "vtt"
+            head.contains("[Script Info]", true) || lower.endsWith(".ass") -> "ass"
+            lower.endsWith(".ssa") -> "ssa"
+            else -> "srt"
+        }
+    }
+
+    private fun extractAndHostSubtitle(
+        client: OkHttpClient,
+        url: String,
+        headers: Map<String, String>,
+        season: Int?,
+        episode: Int?,
+        sourceTag: String
+    ): String? {
+        val raw = httpGetBytes(client, url, headers) ?: return null
+        if (raw.size < 16) return null
+
+        // 1. Giải nén ZIP (SubDL)
+        if (raw.size >= 4 && raw[0] == 0x50.toByte() && raw[1] == 0x4B.toByte()) {
+            var bestScore = -1
+            var bestExt = "srt"
+            var bestText: String? = null
+            try {
+                ZipInputStream(ByteArrayInputStream(raw)).use { zis ->
+                    while (true) {
+                        val entry = zis.nextEntry ?: break
+                        if (entry.isDirectory) continue
+                        val name = entry.name.lowercase()
+                        if (name.contains("__macosx") || name.contains("sample")) continue
+                        if (!name.endsWith(".srt") && !name.endsWith(".vtt") && !name.endsWith(".ass") && !name.endsWith(".ssa")) continue
+                        val entryBytes = readBoundedBytes(zis, MAX_ARCHIVE_BYTES)
+                        val text = decodeTextBytes(entryBytes)
+                        if (!looksLikeSubtitle(text)) continue
+                        var score = when {
+                            name.endsWith(".srt") -> 40
+                            name.endsWith(".vtt") -> 35
+                            else -> 25
+                        }
+                        if (episode != null) {
+                            val ep2 = episode.toString().padStart(2, '0')
+                            val s2 = (season ?: 1).toString().padStart(2, '0')
+                            if (Regex("""(s0?$s2.?e0?$ep2|\b${season ?: 1}x0?$ep2\b|\be$ep2\b)""").containsMatchIn(name)) {
+                                score += 200
+                            }
+                        }
+                        score += minOf(entryBytes.size / 1024, 150)
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestExt = detectExt(text, name)
+                            bestText = text
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                return null
+            }
+            val finalSub = bestText ?: return null
+            return TvHaySubServer.hostSubtitle(bestExt, finalSub.toByteArray(Charsets.UTF_8))
+        }
+
+        // 2. Giải nén GZIP (OpenSubtitles .gz)
+        if (raw.size >= 2 && raw[0] == 0x1F.toByte() && raw[1] == 0x8B.toByte()) {
+            return try {
+                val unzipped = GZIPInputStream(ByteArrayInputStream(raw)).use { readBoundedBytes(it, MAX_ARCHIVE_BYTES) }
+                val text = decodeTextBytes(unzipped)
+                if (!looksLikeSubtitle(text)) return null
+                TvHaySubServer.hostSubtitle(detectExt(text), text.toByteArray(Charsets.UTF_8))
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        // 3. Bỏ qua file nén RAR / 7z để thử bản khác
+        val isRar = raw.size >= 4 && raw[0] == 0x52.toByte() && raw[1] == 0x61.toByte() && raw[2] == 0x72.toByte() && raw[3] == 0x21.toByte()
+        val is7z = raw.size >= 6 && raw[0] == 0x37.toByte() && raw[1] == 0x7A.toByte() && raw[2] == 0xBC.toByte() && raw[3] == 0xAF.toByte()
+        if (isRar || is7z) {
+            ClipboardLogger.logAndCopy("SUBS", "$sourceTag bỏ qua file nén ${if (isRar) "RAR" else "7z"}, tìm bản khác")
+            return null
+        }
+
+        // 4. Văn bản phụ đề thuần
+        val text = decodeTextBytes(raw)
+        if (!looksLikeSubtitle(text)) return null
+        return TvHaySubServer.hostSubtitle(detectExt(text), text.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun tmdbJsonGet(client: OkHttpClient, pathAndQuery: String): JSONObject? {
+        val sep = if (pathAndQuery.contains("?")) "&" else "?"
+        for (host in tmdbHosts) {
+            val txt = httpGetText(
+                client,
+                "$host$pathAndQuery${sep}api_key=$TVHAY_TMDB_API_KEY",
+                mapOf("Accept" to "application/json")
+            ) ?: continue
+            val obj = runCatching { JSONObject(txt) }.getOrNull() ?: continue
+            if (obj.has("status_code")) continue
+            return obj
+        }
+        return null
+    }
+
+    private fun resolveTmdbAndImdb(client: OkHttpClient, meta: TvHayMediaMeta): ResolvedIds {
+        val cacheKey = "${meta.filmUrl}|${meta.enTitle}|${meta.viTitle}|${meta.year}|${meta.isTv}"
+        resolvedCache[cacheKey]?.let { return it }
+
+        val kind = if (meta.isTv) "tv" else "movie"
+        val queries = linkedSetOf<Pair<String, String>>()
+        val cleanEn = cleanTitleAndSeason(meta.enTitle).first
+        val cleanVi = cleanTitleAndSeason(meta.viTitle).first
+        if (cleanEn.isNotBlank()) {
+            for (part in cleanEn.split(Regex("""\s+(?:/|\|)\s+"""))) {
+                val p = part.trim()
+                if (p.isNotBlank()) queries.add(p to "en-US")
+            }
+            queries.add(cleanEn to "en-US")
+        }
+        if (cleanVi.isNotBlank() && !cleanVi.equals(cleanEn, ignoreCase = true)) {
+            queries.add(cleanVi to "vi-VN")
+        }
+
+        var matchedTmdbId: Int? = null
+        var matchedKind = kind
+        var matchedTitle: String? = null
+        var matchedYear: Int? = meta.year
+
+        outer@ for ((q, langCode) in queries) {
+            val encoded = URLEncoder.encode(q, "UTF-8")
+            val paths = buildList {
+                if (meta.year != null) {
+                    val yearParam = if (meta.isTv) "first_air_date_year=${meta.year}" else "year=${meta.year}"
+                    add("/search/$kind?query=$encoded&$yearParam&language=$langCode")
+                }
+                add("/search/$kind?query=$encoded&language=$langCode")
+                add("/search/multi?query=$encoded&language=$langCode")
+            }
+
+            for (p in paths) {
+                val root = tmdbJsonGet(client, p) ?: continue
+                val arr = root.optJSONArray("results") ?: continue
+                if (arr.length() == 0) continue
+
+                var bestObj: JSONObject? = null
+                var bestScore = Int.MIN_VALUE
+                for (i in 0 until minOf(arr.length(), 8)) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val itemType = item.optString("media_type").ifBlank { kind }
+                    if (itemType != "movie" && itemType != "tv") continue
+                    val date = item.optString("release_date").ifBlank { item.optString("first_air_date") }
+                    val itemYear = date.take(4).toIntOrNull()
+                    var score = 50 - i * 4
+                    if (itemType == kind) score += 30
+                    if (meta.year != null && itemYear != null) {
+                        val diff = kotlin.math.abs(meta.year - itemYear)
+                        score += when {
+                            diff == 0 -> 80
+                            diff == 1 -> 40
+                            else -> -25
+                        }
+                    }
+                    val itemTitle = item.optString("original_title")
+                        .ifBlank { item.optString("original_name") }
+                        .ifBlank { item.optString("title") }
+                        .ifBlank { item.optString("name") }
+                    if (itemTitle.equals(q, ignoreCase = true)) score += 60
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestObj = item
+                    }
+                }
+
+                if (bestObj != null) {
+                    matchedTmdbId = bestObj.optInt("id", 0).takeIf { it > 0 }
+                    matchedKind = bestObj.optString("media_type").ifBlank { kind }
+                    matchedTitle = bestObj.optString("original_title")
+                        .ifBlank { bestObj.optString("original_name") }
+                        .ifBlank { bestObj.optString("title") }
+                        .ifBlank { bestObj.optString("name") }
+                        .takeIf { it.isNotBlank() }
+                    val d = bestObj.optString("release_date").ifBlank { bestObj.optString("first_air_date") }
+                    matchedYear = d.take(4).toIntOrNull() ?: meta.year
+                    if (matchedTmdbId != null) break@outer
+                }
+            }
+        }
+
+        var imdbId: String? = null
+        var canonicalTitle = matchedTitle ?: cleanEn.ifBlank { cleanVi.ifBlank { null } }
+        var canonicalYear = matchedYear
+
+        if (matchedTmdbId != null) {
+            val detail = tmdbJsonGet(client, "/$matchedKind/$matchedTmdbId?append_to_response=external_ids")
+            if (detail != null) {
+                imdbId = detail.optString("imdb_id")
+                    .ifBlank { detail.optJSONObject("external_ids")?.optString("imdb_id").orEmpty() }
+                    .takeIf { it.startsWith("tt") }
+                val enCanonical = detail.optString("title")
+                    .ifBlank { detail.optString("name") }
+                    .ifBlank { detail.optString("original_title") }
+                    .ifBlank { detail.optString("original_name") }
+                    .takeIf { it.isNotBlank() }
+                if (enCanonical != null) canonicalTitle = enCanonical
+                val d = detail.optString("release_date").ifBlank { detail.optString("first_air_date") }
+                canonicalYear = d.take(4).toIntOrNull() ?: canonicalYear
+            }
+        }
+
+        val result = ResolvedIds(
+            imdbId = imdbId,
+            tmdbId = matchedTmdbId?.toString(),
+            canonicalTitle = canonicalTitle,
+            year = canonicalYear
+        )
+        if (imdbId != null || matchedTmdbId != null) {
+            resolvedCache[cacheKey] = result
+        }
+        return result
+    }
+
+    private fun fromOpenSubtitlesQuota(
+        client: OkHttpClient,
+        imdbId: String?,
+        title: String?,
+        season: Int?,
+        episode: Int?,
+        osLang: String,
+        quota: Int
+    ): List<SubCandidate> {
+        val norm = if (osLang == "vie") "vi" else "en"
+        val labelBase = if (norm == "vi") "Tiếng Việt" else "English"
+        val out = ArrayList<SubCandidate>(quota)
+
+        val imdbDigits = imdbId?.removePrefix("tt")?.trim()?.takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }
+        val restUrls = ArrayList<String>(3)
+        if (!imdbDigits.isNullOrBlank()) {
+            val cleanDigits = imdbDigits.trimStart('0').ifEmpty { imdbDigits }
+            if (season != null && episode != null) {
+                restUrls.add("https://rest.opensubtitles.org/search/episode-$episode/imdbid-$cleanDigits/season-$season/sublanguageid-$osLang")
+                restUrls.add("https://rest.opensubtitles.org/search/imdbid-$cleanDigits/sublanguageid-$osLang")
+            } else {
+                restUrls.add("https://rest.opensubtitles.org/search/imdbid-$cleanDigits/sublanguageid-$osLang")
+            }
+        } else if (!title.isNullOrBlank()) {
+            val q = URLEncoder.encode(title, "UTF-8").replace("+", "%20")
+            if (season != null && episode != null) {
+                restUrls.add("https://rest.opensubtitles.org/search/episode-$episode/query-$q/season-$season/sublanguageid-$osLang")
+            }
+            restUrls.add("https://rest.opensubtitles.org/search/query-$q/sublanguageid-$osLang")
+        }
+
+        for (restUrl in restUrls) {
+            if (out.size >= quota) break
+            val jsonText = httpGetText(client, restUrl, mapOf("User-Agent" to "TemporaryUserAgent", "X-User-Agent" to "TemporaryUserAgent"))
+                ?: continue
+            if (!jsonText.trimStart().startsWith("[")) continue
+            val arr = runCatching { JSONArray(jsonText) }.getOrNull() ?: continue
+            val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                .sortedWith(
+                    compareBy<JSONObject> {
+                        when (it.optString("SubFormat", "").lowercase()) {
+                            "srt", "vtt" -> 0
+                            else -> 1
+                        }
+                    }.thenByDescending { it.optString("SubDownloadsCnt").toIntOrNull() ?: 0 }
+                )
+            for (item in items) {
+                if (out.size >= quota) break
+                val fmt = item.optString("SubFormat").lowercase()
+                if (fmt.isNotBlank() && fmt !in listOf("srt", "vtt", "ass", "ssa")) continue
+                val idFile = item.optString("IDSubtitleFile")
+                val gzLink = item.optString("SubDownloadLink")
+                val stremioUtf8 = if (idFile.isNotBlank()) {
+                    "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/$idFile"
+                } else ""
+                val hosted = (if (stremioUtf8.isNotBlank()) extractAndHostSubtitle(client, stremioUtf8, emptyMap(), season, episode, "OpenSubs") else null)
+                    ?: (if (gzLink.startsWith("http")) extractAndHostSubtitle(client, gzLink, emptyMap(), season, episode, "OpenSubs") else null)
+                    ?: continue
+                val idx = out.size + 1
+                out.add(SubCandidate(norm, "$labelBase #$idx [OpenSubs]", hosted, "OpenSubs", 150 - idx))
+            }
+        }
+
+        if (out.size < quota && !imdbId.isNullOrBlank()) {
+            val mediaKey = if (season != null && episode != null) "series/$imdbId:$season:$episode" else "movie/$imdbId"
+            val jsonText = httpGetText(client, "https://opensubtitles-v3.strem.io/subtitles/$mediaKey.json")
+            if (!jsonText.isNullOrBlank()) {
+                val arr = runCatching { JSONObject(jsonText).optJSONArray("subtitles") }.getOrNull()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        if (out.size >= quota) break
+                        val o = arr.optJSONObject(i) ?: continue
+                        val code = normalizeLang(o.optString("lang"))
+                        if (code != norm) continue
+                        val url = o.optString("url")
+                        if (!url.startsWith("http")) continue
+                        val hosted = extractAndHostSubtitle(client, url, emptyMap(), season, episode, "OpenSubs-v3") ?: continue
+                        val idx = out.size + 1
+                        out.add(SubCandidate(norm, "$labelBase #$idx [OpenSubs]", hosted, "OpenSubs", 130 - idx))
+                    }
+                }
+            }
+        }
+
+        return out
+    }
+
+    private fun fromSubDLQuota(
+        client: OkHttpClient,
+        imdbId: String?,
+        tmdbId: String?,
+        title: String?,
+        year: Int?,
+        season: Int?,
+        episode: Int?,
+        isTv: Boolean
+    ): List<SubCandidate> {
+        val out = ArrayList<SubCandidate>(TARGET_SD_VI + TARGET_SD_EN)
+
+        if (SUBDL_API_KEY.isNotBlank()) {
+            val params = ArrayList<String>()
+            params.add("api_key=${URLEncoder.encode(SUBDL_API_KEY, "UTF-8")}")
+            when {
+                !imdbId.isNullOrBlank() -> params.add("imdb_id=$imdbId")
+                !tmdbId.isNullOrBlank() && tmdbId.all { it.isDigit() } -> params.add("tmdb_id=$tmdbId")
+                !title.isNullOrBlank() -> params.add("film_name=${URLEncoder.encode(title, "UTF-8")}")
+            }
+            if (isTv) {
+                params.add("type=tv")
+                if (season != null) params.add("season_number=$season")
+                if (episode != null) params.add("episode_number=$episode")
+            } else {
+                params.add("type=movie")
+            }
+            params.add("languages=VI,EN")
+            params.add("subs_per_page=20")
+            val jsonText = httpGetText(client, "https://api.subdl.com/api/v1/subtitles?${params.joinToString("&")}")
+            if (!jsonText.isNullOrBlank()) {
+                val arr = runCatching { JSONObject(jsonText).optJSONArray("subtitles") }.getOrNull()
+                if (arr != null) {
+                    var viCount = 0
+                    var enCount = 0
+                    for (i in 0 until arr.length()) {
+                        if (viCount >= TARGET_SD_VI && enCount >= TARGET_SD_EN) break
+                        val o = arr.optJSONObject(i) ?: continue
+                        val code = normalizeLang(o.optString("lang").ifBlank { o.optString("language") })
+                        if (code == "vi" && viCount >= TARGET_SD_VI) continue
+                        if (code == "en" && enCount >= TARGET_SD_EN) continue
+                        if (code != "vi" && code != "en") continue
+                        val rawUrl = o.optString("url").ifBlank { o.optString("download_url") }
+                        if (rawUrl.isBlank()) continue
+                        val full = when {
+                            rawUrl.startsWith("http") -> rawUrl
+                            rawUrl.startsWith("/") -> "https://dl.subdl.com$rawUrl"
+                            else -> "https://dl.subdl.com/$rawUrl"
+                        }
+                        val hosted = extractAndHostSubtitle(client, full, mapOf("Referer" to "https://subdl.com/"), season, episode, "SubDL") ?: continue
+                        if (code == "vi") {
+                            viCount++
+                            out.add(SubCandidate("vi", "Tiếng Việt #$viCount [SubDL]", hosted, "SubDL", 145 - viCount))
+                        } else {
+                            enCount++
+                            out.add(SubCandidate("en", "English #$enCount [SubDL]", hosted, "SubDL", 95 - enCount))
+                        }
+                    }
+                    if (out.isNotEmpty()) return out
+                }
+            }
+        }
+
+        val pageBase = resolveSubDLPageUrl(client, imdbId, title, year, isTv) ?: return out
+        val cleanBase = pageBase.trimEnd('/')
+        var viCount = 0
+        for (dl in scrapeSubDLLangLinks(client, "$cleanBase/vietnamese", episode)) {
+            if (viCount >= TARGET_SD_VI) break
+            val hosted = extractAndHostSubtitle(client, dl, mapOf("Referer" to "$cleanBase/vietnamese"), season, episode, "SubDL") ?: continue
+            viCount++
+            out.add(SubCandidate("vi", "Tiếng Việt #$viCount [SubDL]", hosted, "SubDL", 140 - viCount))
+        }
+        var enCount = 0
+        for (dl in scrapeSubDLLangLinks(client, "$cleanBase/english", episode)) {
+            if (enCount >= TARGET_SD_EN) break
+            val hosted = extractAndHostSubtitle(client, dl, mapOf("Referer" to "$cleanBase/english"), season, episode, "SubDL") ?: continue
+            enCount++
+            out.add(SubCandidate("en", "English #$enCount [SubDL]", hosted, "SubDL", 90 - enCount))
+        }
+        return out
+    }
+
+    private fun resolveSubDLPageUrl(
+        client: OkHttpClient,
+        imdbId: String?,
+        title: String?,
+        year: Int?,
+        isTv: Boolean
+    ): String? {
+        val queries = ArrayList<String>(3)
+        if (!imdbId.isNullOrBlank()) queries.add(imdbId)
+        if (!title.isNullOrBlank()) {
+            val clean = cleanTitleAndSeason(title).first
+            if (year != null && year > 1900) queries.add("$clean $year")
+            queries.add(clean)
+        }
+        val kindPath = if (isTv) "tv" else "movie"
+        for (q in queries.distinct()) {
+            val encoded = URLEncoder.encode(q, "UTF-8")
+            val html = httpGetText(client, "https://subdl.com/search/$encoded") ?: continue
+            val candidates = Regex("""href="(https://subdl\.com/subtitle/sd[^"'\s]+|/subtitle/sd[^"'\s]+)"""")
+                .findAll(html)
+                .map { m ->
+                    val u = m.groupValues[1]
+                    if (u.startsWith("http")) u else "https://subdl.com$u"
+                }
+                .distinct()
+                .toList()
+            if (candidates.isEmpty()) continue
+            return candidates.firstOrNull { isTv && it.contains("/tv/") }
+                ?: candidates.firstOrNull { !isTv && !it.contains("/tv/") }
+                ?: candidates.firstOrNull { it.contains("/$kindPath/") }
+                ?: candidates.first()
+        }
+        return null
+    }
+
+    private fun scrapeSubDLLangLinks(client: OkHttpClient, pageUrl: String, episode: Int?): List<String> {
+        val html = httpGetText(client, pageUrl) ?: return emptyList()
+        val matches = Regex("""href="(https://dl\.subdl\.com/subtitle/[^"'\s]+)"""")
+            .findAll(html).toList()
+        val scored = ArrayList<Pair<Int, String>>(matches.size)
+        val epTag = episode?.let { "e" + it.toString().padStart(2, '0') }
+        for (m in matches) {
+            val dl = m.groupValues[1]
+            val ctx = html.substring((m.range.first - 500).coerceAtLeast(0), m.range.first).lowercase()
+            var score = 10
+            if (epTag != null && (ctx.contains(epTag) || ctx.contains("complete"))) score += 50
+            if (ctx.contains("hearing impaired") || ctx.contains("sdh")) score -= 5
+            scored.add(score to dl)
+        }
+        return scored.sortedByDescending { it.first }.map { it.second }
+    }
+}
+
 class TvHayProvider : MainAPI() {
     override var mainUrl = "https://tvhay.buzz"
     override var name = "TvHay"
@@ -707,6 +1446,17 @@ class TvHayProvider : MainAPI() {
         TvType.AsianDrama,
         TvType.Anime
     )
+
+    private val metaCache = ConcurrentHashMap<String, TvHayMediaMeta>()
+
+    private val subHttpClient: OkHttpClient by lazy {
+        app.baseClient.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
 
     companion object {
         @Volatile
@@ -924,9 +1674,12 @@ class TvHayProvider : MainAPI() {
                     }
                 }
             }
+            val rawEnTitle = doc.selectFirst("p.movie-name-en")?.text()?.trim().orEmpty()
             if (year == null) {
-                year = parseYear(doc.selectFirst("p.movie-name-en")?.text())
+                year = parseYear(rawEnTitle) ?: parseYear(title)
             }
+            val (cleanEnTitle, enSeason) = TvHaySubtitles.cleanTitleAndSeason(rawEnTitle)
+            val (cleanViTitle, viSeason) = TvHaySubtitles.cleanTitleAndSeason(title)
 
             val recommendations = parseCards(doc.selectFirst(".related-block"))
 
@@ -990,7 +1743,21 @@ class TvHayProvider : MainAPI() {
 
             if (isSingleMovie) {
                 val firstPairs = groupedEpisodes.values.firstOrNull().orEmpty()
-                val movieData = firstPairs.joinToString(ENTRY_SEP) { "${it.first}$PAIR_SEP${it.second}" }
+                val movieMeta = TvHayMediaMeta(
+                    viTitle = cleanViTitle,
+                    enTitle = cleanEnTitle,
+                    year = year,
+                    season = null,
+                    episode = null,
+                    isTv = false,
+                    filmUrl = filmUrl
+                )
+                firstPairs.forEach { metaCache[it.second] = movieMeta }
+                val movieData = buildString {
+                    append(firstPairs.joinToString(ENTRY_SEP) { "${it.first}$PAIR_SEP${it.second}" })
+                    if (isNotEmpty()) append(ENTRY_SEP)
+                    append(encodeMetaToken(movieMeta))
+                }
                 ClipboardLogger.logAndCopy("load", "Movie: $title ($year) | servers=${firstPairs.size}")
                 newMovieLoadResponse(title, filmUrl, TvType.Movie, movieData) {
                     this.posterUrl = poster
@@ -1001,6 +1768,7 @@ class TvHayProvider : MainAPI() {
                     if (recommendations.isNotEmpty()) this.recommendations = recommendations
                 }
             } else {
+                val seriesSeason = enSeason ?: viSeason ?: 1
                 val episodes = mutableListOf<Episode>()
                 var seqNum = 1
                 for ((key, serverPairs) in groupedEpisodes) {
@@ -1011,17 +1779,31 @@ class TvHayProvider : MainAPI() {
                     } else {
                         rawLabel
                     }
-                    val epData = serverPairs.joinToString(ENTRY_SEP) { "${it.first}$PAIR_SEP${it.second}" }
+                    val epMeta = TvHayMediaMeta(
+                        viTitle = cleanViTitle,
+                        enTitle = cleanEnTitle,
+                        year = year,
+                        season = seriesSeason,
+                        episode = epNum,
+                        isTv = true,
+                        filmUrl = filmUrl
+                    )
+                    serverPairs.forEach { metaCache[it.second] = epMeta }
+                    val epData = buildString {
+                        append(serverPairs.joinToString(ENTRY_SEP) { "${it.first}$PAIR_SEP${it.second}" })
+                        if (isNotEmpty()) append(ENTRY_SEP)
+                        append(encodeMetaToken(epMeta))
+                    }
                     episodes.add(
                         newEpisode(epData) {
                             this.name = displayName
                             this.episode = epNum
-                            this.season = 1
+                            this.season = seriesSeason
                         }
                     )
                     seqNum++
                 }
-                ClipboardLogger.logAndCopy("load", "Series: $title ($year) | episodes=${episodes.size}")
+                ClipboardLogger.logAndCopy("load", "Series: $title ($year) | S$seriesSeason | episodes=${episodes.size}")
                 newTvSeriesLoadResponse(title, filmUrl, TvType.TvSeries, episodes) {
                     this.posterUrl = poster
                     this.plot = plot
@@ -1036,6 +1818,36 @@ class TvHayProvider : MainAPI() {
             ClipboardLogger.logAndCopy("load Error", "$url -> ${e.message}")
             null
         }
+    }
+
+    private fun encodeMetaToken(meta: TvHayMediaMeta): String {
+        val json = JSONObject().apply {
+            put("vi", meta.viTitle)
+            put("en", meta.enTitle)
+            meta.year?.let { put("y", it) }
+            meta.season?.let { put("s", it) }
+            meta.episode?.let { put("e", it) }
+            put("tv", meta.isTv)
+            put("url", meta.filmUrl)
+        }.toString()
+        val b64 = Base64.encodeToString(json.toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP)
+        return "$META_PREFIX$PAIR_SEP$b64"
+    }
+
+    private fun decodeMetaToken(b64: String): TvHayMediaMeta? {
+        return runCatching {
+            val raw = String(Base64.decode(b64, Base64.URL_SAFE or Base64.NO_WRAP), Charsets.UTF_8)
+            val obj = JSONObject(raw)
+            TvHayMediaMeta(
+                viTitle = obj.optString("vi"),
+                enTitle = obj.optString("en"),
+                year = if (obj.has("y")) obj.optInt("y").takeIf { it > 1900 } else null,
+                season = if (obj.has("s")) obj.optInt("s").takeIf { it > 0 } else null,
+                episode = if (obj.has("e")) obj.optInt("e").takeIf { it > 0 } else null,
+                isTv = obj.optBoolean("tv", false),
+                filmUrl = obj.optString("url")
+            )
+        }.getOrNull()
     }
 
     // =========================================================================
@@ -1059,13 +1871,20 @@ class TvHayProvider : MainAPI() {
         ClipboardLogger.reset()
         ClipboardLogger.logAndCopy("LoadLinks Start", "Data: $data")
 
+        var metaFromData: TvHayMediaMeta? = null
         val serverWatchList = data.split(ENTRY_SEP)
             .mapNotNull { token ->
                 val t = token.trim()
                 if (t.isEmpty()) return@mapNotNull null
                 val idx = t.indexOf(PAIR_SEP)
                 if (idx > 0) {
-                    t.substring(0, idx).trim() to absUrl(t.substring(idx + PAIR_SEP.length))
+                    val left = t.substring(0, idx).trim()
+                    val right = t.substring(idx + PAIR_SEP.length).trim()
+                    if (left == META_PREFIX) {
+                        metaFromData = decodeMetaToken(right)
+                        return@mapNotNull null
+                    }
+                    left to absUrl(right)
                 } else {
                     "Server" to absUrl(t)
                 }
@@ -1078,52 +1897,99 @@ class TvHayProvider : MainAPI() {
         }
 
         val emittedUrls = Collections.synchronizedSet(HashSet<String>())
+        val seenSubs = Collections.synchronizedSet(HashSet<String>())
         val foundAny = AtomicBoolean(false)
+        val subPool = Executors.newFixedThreadPool(4)
+        val extSubsFutureRef = AtomicReference<Future<List<TvHaySubtitles.SubCandidate>>?>(null)
+        val subStarted = AtomicBoolean(false)
 
-        serverWatchList.amap { (serverLabel, watchUrl) ->
-            try {
-                ClipboardLogger.logAndCopy("Watch Fetch", "[$serverLabel] $watchUrl")
-                val watchHtml = app.get(watchUrl, headers = browserHeaders(mainUrl), timeout = 20L).text
-                val doc = Jsoup.parse(watchHtml, watchUrl)
-
-                val candidatePlayers = mutableListOf<String>()
-                firstGroup(LINK_HPRO_PATTERN, watchHtml)?.let { candidatePlayers.add(absUrl(it)) }
-                firstGroup(LINK_SPRO_PATTERN, watchHtml)?.let { candidatePlayers.add(absUrl(it)) }
-                doc.selectFirst("iframe#movie-iframe")?.attr("src")?.takeIf { it.isNotBlank() }?.let {
-                    candidatePlayers.add(absUrl(it))
-                }
-
-                // Khử trùng lặp nếu linkHPro & linkSPro trỏ về cùng 1 URL gốc hoặc cùng ?url=...m3u8
-                val uniqueTargets = linkedMapOf<String, String>()
-                for (playerUrl in candidatePlayers) {
-                    val directM3u8 = extractQueryUrlParam(playerUrl)
-                    val dedupKey = directM3u8 ?: playerUrl
-                    if (!uniqueTargets.containsKey(dedupKey)) {
-                        uniqueTargets[dedupKey] = playerUrl
-                    }
-                }
-
-                if (uniqueTargets.isEmpty()) {
-                    ClipboardLogger.logAndCopy("Watch Empty", "[$serverLabel] Không tìm thấy link player")
-                    return@amap
-                }
-
-                for ((dedupKey, playerUrl) in uniqueTargets) {
-                    val ok = resolvePlayerTarget(
-                        serverLabel = serverLabel,
-                        watchUrl = watchUrl,
-                        playerUrl = playerUrl,
-                        directUrlParam = if (dedupKey != playerUrl) dedupKey else null,
-                        emittedUrls = emittedUrls,
-                        subtitleCallback = subtitleCallback,
-                        callback = callback
-                    )
-                    if (ok) foundAny.set(true)
-                }
-            } catch (e: Exception) {
-                if (e is java.util.concurrent.CancellationException) throw e
-                ClipboardLogger.logAndCopy("Watch Error", "[$serverLabel] ${e.message}")
+        try {
+            val initialMeta = metaFromData ?: serverWatchList.firstNotNullOfOrNull { metaCache[it.second] }
+            if (initialMeta != null && subStarted.compareAndSet(false, true)) {
+                extSubsFutureRef.set(TvHaySubtitles.submitAll(subPool, subHttpClient, initialMeta))
             }
+
+            serverWatchList.amap { (serverLabel, watchUrl) ->
+                try {
+                    ClipboardLogger.logAndCopy("Watch Fetch", "[$serverLabel] $watchUrl")
+                    val watchHtml = app.get(watchUrl, headers = browserHeaders(mainUrl), timeout = 20L).text
+                    val doc = Jsoup.parse(watchHtml, watchUrl)
+
+                    if (!subStarted.get()) {
+                        val rawVi = doc.selectFirst("h1.movie-name-vi, h1")?.text()?.trim().orEmpty()
+                        val rawEn = doc.selectFirst("p.movie-name-en")?.text()?.trim().orEmpty()
+                        val fallbackTitle = rawEn.ifBlank { rawVi }
+                        if (fallbackTitle.isNotBlank() && subStarted.compareAndSet(false, true)) {
+                            val epGuess = firstGroup(Pattern.compile("""tap-(\d+)""", Pattern.CASE_INSENSITIVE), watchUrl)?.toIntOrNull()
+                            val isTvGuess = epGuess != null && !watchUrl.contains("/full", ignoreCase = true)
+                            val (cleanEn, enSeason) = TvHaySubtitles.cleanTitleAndSeason(rawEn)
+                            val (cleanVi, viSeason) = TvHaySubtitles.cleanTitleAndSeason(rawVi)
+                            val fallbackMeta = TvHayMediaMeta(
+                                viTitle = cleanVi,
+                                enTitle = cleanEn,
+                                year = parseYear(rawEn) ?: parseYear(rawVi),
+                                season = if (isTvGuess) (enSeason ?: viSeason ?: 1) else null,
+                                episode = if (isTvGuess) epGuess else null,
+                                isTv = isTvGuess,
+                                filmUrl = watchUrl
+                            )
+                            extSubsFutureRef.set(TvHaySubtitles.submitAll(subPool, subHttpClient, fallbackMeta))
+                        }
+                    }
+
+                    val candidatePlayers = mutableListOf<String>()
+                    firstGroup(LINK_HPRO_PATTERN, watchHtml)?.let { candidatePlayers.add(absUrl(it)) }
+                    firstGroup(LINK_SPRO_PATTERN, watchHtml)?.let { candidatePlayers.add(absUrl(it)) }
+                    doc.selectFirst("iframe#movie-iframe")?.attr("src")?.takeIf { it.isNotBlank() }?.let {
+                        candidatePlayers.add(absUrl(it))
+                    }
+
+                    // Khử trùng lặp nếu linkHPro & linkSPro trỏ về cùng 1 URL gốc hoặc cùng ?url=...m3u8
+                    val uniqueTargets = linkedMapOf<String, String>()
+                    for (playerUrl in candidatePlayers) {
+                        val directM3u8 = extractQueryUrlParam(playerUrl)
+                        val dedupKey = directM3u8 ?: playerUrl
+                        if (!uniqueTargets.containsKey(dedupKey)) {
+                            uniqueTargets[dedupKey] = playerUrl
+                        }
+                    }
+
+                    if (uniqueTargets.isEmpty()) {
+                        ClipboardLogger.logAndCopy("Watch Empty", "[$serverLabel] Không tìm thấy link player")
+                        return@amap
+                    }
+
+                    for ((dedupKey, playerUrl) in uniqueTargets) {
+                        val ok = resolvePlayerTarget(
+                            serverLabel = serverLabel,
+                            watchUrl = watchUrl,
+                            playerUrl = playerUrl,
+                            directUrlParam = if (dedupKey != playerUrl) dedupKey else null,
+                            emittedUrls = emittedUrls,
+                            subtitleCallback = subtitleCallback,
+                            callback = callback
+                        )
+                        if (ok) foundAny.set(true)
+                    }
+                } catch (e: Exception) {
+                    if (e is java.util.concurrent.CancellationException) throw e
+                    ClipboardLogger.logAndCopy("Watch Error", "[$serverLabel] ${e.message}")
+                }
+            }
+
+            val extSubs = TvHaySubtitles.awaitResults(extSubsFutureRef.get())
+            var extSubCount = 0
+            for (sub in extSubs) {
+                if (seenSubs.add(sub.url)) {
+                    subtitleCallback.invoke(SubtitleFile(sub.label, sub.url))
+                    extSubCount++
+                }
+            }
+            if (extSubCount > 0) {
+                ClipboardLogger.logAndCopy("Subtitles", "Đã nạp $extSubCount phụ đề từ OpenSubs & SubDL")
+            }
+        } finally {
+            subPool.shutdownNow()
         }
 
         ClipboardLogger.logAndCopy("LoadLinks Done", "Success=${foundAny.get()}, streams=${emittedUrls.size}")
