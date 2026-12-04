@@ -22,11 +22,14 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.InetAddress
@@ -35,8 +38,18 @@ import java.net.Socket
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.GZIPInputStream
+import java.util.zip.ZipInputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -576,6 +589,568 @@ private object VidnetHlsProxy {
     }
 }
 
+/**
+ * Server HTTP nội bộ 127.0.0.1 (LRU 16 mục) giải nén .zip (SubDL) & .gz (OpenSubtitles) về UTF-8 thuần cho ExoPlayer.
+ */
+private object VidnetSubServer {
+    private const val MAX_CACHE_ITEMS = 16
+    private val lock = Any()
+    private val counter = AtomicInteger(0)
+    private val cache = object : LinkedHashMap<String, Pair<String, ByteArray>>(20, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, ByteArray>>?): Boolean =
+            size > MAX_CACHE_ITEMS
+    }
+
+    @Volatile
+    private var boundPort: Int = -1
+
+    private fun ensureStarted(): Int {
+        if (boundPort > 0) return boundPort
+        synchronized(lock) {
+            if (boundPort > 0) return boundPort
+            val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+            boundPort = server.localPort
+            val worker = Thread {
+                while (true) {
+                    val sock = try { server.accept() } catch (_: Throwable) { break }
+                    handleSocket(sock)
+                }
+            }
+            worker.name = "Vidnet-SubServer"
+            worker.isDaemon = true
+            worker.start()
+            return boundPort
+        }
+    }
+
+    private fun handleSocket(sock: Socket) {
+        try {
+            sock.soTimeout = 3000
+            val reader = sock.getInputStream().bufferedReader(Charsets.UTF_8)
+            val reqLine = reader.readLine() ?: return
+            var headerLines = 0
+            while (headerLines < 32) {
+                val h = reader.readLine() ?: break
+                if (h.isEmpty()) break
+                headerLines++
+            }
+            val parts = reqLine.split(' ')
+            val method = parts.getOrNull(0)?.uppercase() ?: "GET"
+            val path = parts.getOrNull(1)?.substringBefore('?') ?: ""
+            val key = path.substringAfterLast('/')
+            val entry = synchronized(lock) { cache[key] }
+
+            val out = sock.getOutputStream()
+            if (entry == null) {
+                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            } else {
+                val (mime, bytes) = entry
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                out.write(hdr.toByteArray(Charsets.US_ASCII))
+                if (method != "HEAD") out.write(bytes)
+            }
+            out.flush()
+        } catch (_: Throwable) {
+        } finally {
+            try { sock.close() } catch (_: Throwable) {}
+        }
+    }
+
+    fun hostSubtitle(ext: String, utf8Bytes: ByteArray): String? {
+        return try {
+            val port = ensureStarted()
+            val cleanExt = ext.lowercase().let { if (it in listOf("srt", "vtt", "ass", "ssa")) it else "srt" }
+            val mime = when (cleanExt) {
+                "vtt" -> "text/vtt; charset=utf-8"
+                "ass", "ssa" -> "text/x-ssa; charset=utf-8"
+                else -> "application/x-subrip; charset=utf-8"
+            }
+            val key = "sub_${counter.incrementAndGet()}.$cleanExt"
+            synchronized(lock) { cache[key] = mime to utf8Bytes }
+            "http://127.0.0.1:$port/sub/$key"
+        } catch (_: Throwable) {
+            null
+        }
+    }
+}
+
+/**
+ * Bộ tìm & giải nén phụ đề song song cho Vidnet (OpenSubtitles + SubDL):
+ * - 02 Tiếng Việt + 01 Tiếng Anh từ OpenSubtitles (rest.opensubtitles.org + Stremio v3 fallback).
+ * - 02 Tiếng Việt + 01 Tiếng Anh từ SubDL (API + keyless qua subdl.com + giải nén ZIP).
+ * - Tự giải nén .zip / .gz, bỏ qua .rar / .7z để thử bản khác, chuẩn hóa UTF-8 / Windows-1258.
+ */
+private object VidnetSubtitles {
+    private const val SUBDL_API_KEY = ""
+    private const val MAX_ARCHIVE_BYTES = 2_097_152
+    private const val TARGET_OS_VI = 2
+    private const val TARGET_OS_EN = 1
+    private const val TARGET_SD_VI = 2
+    private const val TARGET_SD_EN = 1
+    private const val BROWSER_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+
+    data class SubCandidate(
+        val langCode: String,
+        val label: String,
+        val url: String,
+        val source: String,
+        val score: Int
+    )
+
+    fun isVietnameseLabel(raw: String): Boolean {
+        val s = raw.trim().lowercase()
+        return s == "vi" || s == "vie" || s.contains("viet") || s.contains("tiếng việt") || s.contains("tieng viet")
+    }
+
+    fun isEnglishLabel(raw: String): Boolean {
+        val s = raw.trim().lowercase()
+        return s == "en" || s == "eng" || s.startsWith("english")
+    }
+
+    fun normalizeLang(raw: String): String {
+        val s = raw.trim().lowercase()
+        return when {
+            s == "vi" || s == "vie" || s.contains("viet") || s.contains("tiếng việt") || s.contains("tieng viet") -> "vi"
+            s == "en" || s == "eng" || s.contains("english") -> "en"
+            else -> s
+        }
+    }
+
+    fun submitAll(
+        pool: ExecutorService,
+        client: OkHttpClient,
+        imdbId: String?,
+        tmdbId: String?,
+        title: String?,
+        year: Int?,
+        season: Int?,
+        episode: Int?,
+        isTv: Boolean
+    ): List<Future<List<SubCandidate>>> {
+        ClipboardLogger.logAndCopy(
+            "SUBS",
+            "Tìm song song 2 VI + 1 EN (OpenSubs & SubDL) | imdb=${imdbId ?: "-"} tmdb=${tmdbId ?: "-"} title=${title ?: "-"}"
+        )
+        return listOf(
+            pool.submit(Callable<List<SubCandidate>> { fromOpenSubtitlesQuota(client, imdbId, tmdbId, title, season, episode, isTv, "vie", TARGET_OS_VI) }),
+            pool.submit(Callable<List<SubCandidate>> { fromOpenSubtitlesQuota(client, imdbId, tmdbId, title, season, episode, isTv, "eng", TARGET_OS_EN) }),
+            pool.submit(Callable<List<SubCandidate>> { fromSubDLQuota(client, imdbId, tmdbId, title, year, season, episode, isTv) })
+        )
+    }
+
+    fun collectAndSort(futures: List<Future<List<SubCandidate>>>): List<SubCandidate> {
+        val merged = ArrayList<SubCandidate>(8)
+        val deadline = System.currentTimeMillis() + 9_000L
+        for (f in futures) {
+            val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(350L)
+            val list = runCatching { f.get(rem, TimeUnit.MILLISECONDS) }.getOrNull() ?: emptyList()
+            merged.addAll(list)
+        }
+        return merged
+            .distinctBy { it.url }
+            .sortedWith(compareBy<SubCandidate> { if (it.langCode == "vi") 0 else 1 }.thenByDescending { it.score })
+    }
+
+    private fun httpGetBytes(client: OkHttpClient, url: String, headers: Map<String, String> = emptyMap()): ByteArray? {
+        return runCatching {
+            val rb = Request.Builder().url(url).header("User-Agent", BROWSER_UA)
+            headers.forEach { (k, v) -> rb.header(k, v) }
+            client.newCall(rb.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body ?: return@use null
+                readBoundedBytes(body.byteStream(), MAX_ARCHIVE_BYTES)
+            }
+        }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun httpGetText(client: OkHttpClient, url: String, headers: Map<String, String> = emptyMap()): String? =
+        httpGetBytes(client, url, headers)?.toString(Charsets.UTF_8)
+
+    private fun readBoundedBytes(stream: InputStream, limit: Int): ByteArray {
+        val buf = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        var total = 0
+        while (total < limit) {
+            val n = stream.read(buf, 0, minOf(buf.size, limit - total))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
+    private fun decodeTextBytes(bytes: ByteArray): String {
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        }
+        return try {
+            val dec = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            dec.decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (_: Throwable) {
+            runCatching { String(bytes, Charset.forName("windows-1258")) }.getOrElse { String(bytes, Charsets.UTF_8) }
+        }
+    }
+
+    private fun looksLikeSubtitle(text: String): Boolean {
+        val sample = text.trimStart().take(4096)
+        if (sample.length < 16) return false
+        val low = sample.lowercase()
+        if (low.startsWith("<!doctype") || low.startsWith("<html")) return false
+        return sample.contains("-->") || low.startsWith("webvtt") || low.contains("[events]") || low.contains("dialogue:")
+    }
+
+    private fun detectExt(text: String, fileName: String = ""): String {
+        val lower = fileName.lowercase()
+        val head = text.trimStart()
+        return when {
+            head.startsWith("WEBVTT", true) || lower.endsWith(".vtt") -> "vtt"
+            head.contains("[Script Info]", true) || lower.endsWith(".ass") -> "ass"
+            lower.endsWith(".ssa") -> "ssa"
+            else -> "srt"
+        }
+    }
+
+    private fun extractAndHostSubtitle(
+        client: OkHttpClient,
+        url: String,
+        headers: Map<String, String>,
+        season: Int?,
+        episode: Int?,
+        sourceTag: String
+    ): String? {
+        val raw = httpGetBytes(client, url, headers) ?: return null
+        if (raw.size < 16) return null
+
+        // 1. Giải nén ZIP (SubDL)
+        if (raw.size >= 4 && raw[0] == 0x50.toByte() && raw[1] == 0x4B.toByte()) {
+            var bestScore = -1
+            var bestExt = "srt"
+            var bestText: String? = null
+            try {
+                ZipInputStream(ByteArrayInputStream(raw)).use { zis ->
+                    while (true) {
+                        val entry = zis.nextEntry ?: break
+                        if (entry.isDirectory) continue
+                        val name = entry.name.lowercase()
+                        if (name.contains("__macosx") || name.contains("sample")) continue
+                        if (!name.endsWith(".srt") && !name.endsWith(".vtt") && !name.endsWith(".ass") && !name.endsWith(".ssa")) continue
+                        val entryBytes = readBoundedBytes(zis, MAX_ARCHIVE_BYTES)
+                        val text = decodeTextBytes(entryBytes)
+                        if (!looksLikeSubtitle(text)) continue
+                        var score = when {
+                            name.endsWith(".srt") -> 40
+                            name.endsWith(".vtt") -> 35
+                            else -> 25
+                        }
+                        if (episode != null) {
+                            val ep2 = episode.toString().padStart(2, '0')
+                            val s2 = (season ?: 1).toString().padStart(2, '0')
+                            if (Regex("""(s0?$s2.?e0?$ep2|\b${season ?: 1}x0?$ep2\b|\be$ep2\b)""").containsMatchIn(name)) {
+                                score += 200
+                            }
+                        }
+                        score += minOf(entryBytes.size / 1024, 150)
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestExt = detectExt(text, name)
+                            bestText = text
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                return null
+            }
+            val finalSub = bestText ?: return null
+            return VidnetSubServer.hostSubtitle(bestExt, finalSub.toByteArray(Charsets.UTF_8))
+        }
+
+        // 2. Giải nén GZIP (OpenSubtitles .gz)
+        if (raw.size >= 2 && raw[0] == 0x1F.toByte() && raw[1] == 0x8B.toByte()) {
+            return try {
+                val unzipped = GZIPInputStream(ByteArrayInputStream(raw)).use { readBoundedBytes(it, MAX_ARCHIVE_BYTES) }
+                val text = decodeTextBytes(unzipped)
+                if (!looksLikeSubtitle(text)) return null
+                VidnetSubServer.hostSubtitle(detectExt(text), text.toByteArray(Charsets.UTF_8))
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        // 3. Bỏ qua file nén RAR / 7z để thử bản khác
+        val isRar = raw.size >= 4 && raw[0] == 0x52.toByte() && raw[1] == 0x61.toByte() && raw[2] == 0x72.toByte() && raw[3] == 0x21.toByte()
+        val is7z = raw.size >= 6 && raw[0] == 0x37.toByte() && raw[1] == 0x7A.toByte() && raw[2] == 0xBC.toByte() && raw[3] == 0xAF.toByte()
+        if (isRar || is7z) {
+            ClipboardLogger.logAndCopy("SUBS", "$sourceTag bỏ qua file nén ${if (isRar) "RAR" else "7z"}, tìm bản khác")
+            return null
+        }
+
+        // 4. Văn bản phụ đề thuần
+        val text = decodeTextBytes(raw)
+        if (!looksLikeSubtitle(text)) return null
+        return VidnetSubServer.hostSubtitle(detectExt(text), text.toByteArray(Charsets.UTF_8))
+    }
+
+    fun resolveMetaFromTmdb(
+        client: OkHttpClient,
+        tmdbId: String?,
+        title: String?,
+        isTv: Boolean
+    ): Triple<String?, String?, Int?> {
+        val kind = if (isTv) "tv" else "movie"
+        if (!tmdbId.isNullOrBlank() && tmdbId.all { it.isDigit() }) {
+            val urls = listOf(
+                "$TMDB_BASE_URL/$kind/$tmdbId?api_key=$TMDB_API_KEY&append_to_response=external_ids",
+                "https://api.tmdb.org/3/$kind/$tmdbId?api_key=$TMDB_API_KEY&append_to_response=external_ids",
+                "https://api.themoviedb.org/3/$kind/$tmdbId?api_key=$TMDB_API_KEY&append_to_response=external_ids"
+            )
+            for (u in urls) {
+                val txt = httpGetText(client, u, mapOf("Accept" to "application/json")) ?: continue
+                val obj = runCatching { JSONObject(txt) }.getOrNull() ?: continue
+                if (obj.has("status_code")) continue
+                val imdb = obj.optString("imdb_id").ifBlank { obj.optJSONObject("external_ids")?.optString("imdb_id").orEmpty() }
+                    .takeIf { it.startsWith("tt") }
+                val resolvedTitle = obj.optString("title").ifBlank { obj.optString("name") }.takeIf { it.isNotBlank() }
+                val resolvedYear = obj.optString("release_date").ifBlank { obj.optString("first_air_date") }.take(4).toIntOrNull()
+                if (imdb != null || resolvedTitle != null) {
+                    return Triple(imdb, resolvedTitle, resolvedYear)
+                }
+            }
+        }
+        return Triple(null, title, null)
+    }
+
+    private fun fromOpenSubtitlesQuota(
+        client: OkHttpClient,
+        imdbId: String?,
+        tmdbId: String?,
+        title: String?,
+        season: Int?,
+        episode: Int?,
+        isTv: Boolean,
+        osLang: String,
+        quota: Int
+    ): List<SubCandidate> {
+        val norm = if (osLang == "vie") "vi" else "en"
+        val labelBase = if (norm == "vi") "Tiếng Việt" else "English"
+        val effImdb = imdbId?.takeIf { it.isNotBlank() } ?: resolveMetaFromTmdb(client, tmdbId, title, isTv).first
+        val out = ArrayList<SubCandidate>(quota)
+
+        val imdbDigits = effImdb?.removePrefix("tt")?.trim()?.takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }
+        if (!imdbDigits.isNullOrBlank()) {
+            val cleanDigits = imdbDigits.trimStart('0').ifEmpty { imdbDigits }
+            val restUrls = if (season != null && episode != null) {
+                listOf(
+                    "https://rest.opensubtitles.org/search/episode-$episode/imdbid-$cleanDigits/season-$season/sublanguageid-$osLang",
+                    "https://rest.opensubtitles.org/search/imdbid-$cleanDigits/sublanguageid-$osLang"
+                )
+            } else {
+                listOf("https://rest.opensubtitles.org/search/imdbid-$cleanDigits/sublanguageid-$osLang")
+            }
+            for (restUrl in restUrls) {
+                if (out.size >= quota) break
+                val jsonText = httpGetText(client, restUrl, mapOf("User-Agent" to "TemporaryUserAgent", "X-User-Agent" to "TemporaryUserAgent"))
+                    ?: continue
+                if (!jsonText.trimStart().startsWith("[")) continue
+                val arr = runCatching { JSONArray(jsonText) }.getOrNull() ?: continue
+                val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                    .sortedWith(
+                        compareBy<JSONObject> {
+                            when (it.optString("SubFormat", "").lowercase()) {
+                                "srt", "vtt" -> 0
+                                else -> 1
+                            }
+                        }.thenByDescending { it.optString("SubDownloadsCnt").toIntOrNull() ?: 0 }
+                    )
+                for (item in items) {
+                    if (out.size >= quota) break
+                    val fmt = item.optString("SubFormat").lowercase()
+                    if (fmt.isNotBlank() && fmt !in listOf("srt", "vtt", "ass", "ssa")) continue
+                    val idFile = item.optString("IDSubtitleFile")
+                    val gzLink = item.optString("SubDownloadLink")
+                    val stremioUtf8 = if (idFile.isNotBlank()) {
+                        "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/$idFile"
+                    } else ""
+                    val hosted = (if (stremioUtf8.isNotBlank()) extractAndHostSubtitle(client, stremioUtf8, emptyMap(), season, episode, "OpenSubs") else null)
+                        ?: (if (gzLink.startsWith("http")) extractAndHostSubtitle(client, gzLink, emptyMap(), season, episode, "OpenSubs") else null)
+                        ?: continue
+                    val idx = out.size + 1
+                    out.add(SubCandidate(norm, "$labelBase #$idx [OpenSubs]", hosted, "OpenSubs", 150 - idx))
+                }
+            }
+        }
+
+        if (out.size < quota && !effImdb.isNullOrBlank()) {
+            val mediaKey = if (season != null && episode != null) "series/$effImdb:$season:$episode" else "movie/$effImdb"
+            val jsonText = httpGetText(client, "https://opensubtitles-v3.strem.io/subtitles/$mediaKey.json")
+            if (!jsonText.isNullOrBlank()) {
+                val arr = runCatching { JSONObject(jsonText).optJSONArray("subtitles") }.getOrNull()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        if (out.size >= quota) break
+                        val o = arr.optJSONObject(i) ?: continue
+                        val code = normalizeLang(o.optString("lang"))
+                        if (code != norm) continue
+                        val url = o.optString("url")
+                        if (!url.startsWith("http")) continue
+                        val hosted = extractAndHostSubtitle(client, url, emptyMap(), season, episode, "OpenSubs-v3") ?: continue
+                        val idx = out.size + 1
+                        out.add(SubCandidate(norm, "$labelBase #$idx [OpenSubs]", hosted, "OpenSubs", 130 - idx))
+                    }
+                }
+            }
+        }
+
+        return out
+    }
+
+    private fun fromSubDLQuota(
+        client: OkHttpClient,
+        imdbId: String?,
+        tmdbId: String?,
+        title: String?,
+        year: Int?,
+        season: Int?,
+        episode: Int?,
+        isTv: Boolean
+    ): List<SubCandidate> {
+        val out = ArrayList<SubCandidate>(TARGET_SD_VI + TARGET_SD_EN)
+        val resolved = if (imdbId.isNullOrBlank() || title.isNullOrBlank()) resolveMetaFromTmdb(client, tmdbId, title, isTv) else Triple(imdbId, title, year)
+        val effImdb = imdbId?.takeIf { it.isNotBlank() } ?: resolved.first
+        val effTitle = title?.takeIf { it.isNotBlank() } ?: resolved.second
+        val effYear = year ?: resolved.third
+
+        if (SUBDL_API_KEY.isNotBlank()) {
+            val params = ArrayList<String>()
+            params.add("api_key=${URLEncoder.encode(SUBDL_API_KEY, "UTF-8")}")
+            when {
+                !effImdb.isNullOrBlank() -> params.add("imdb_id=$effImdb")
+                !tmdbId.isNullOrBlank() && tmdbId.all { it.isDigit() } -> params.add("tmdb_id=$tmdbId")
+                !effTitle.isNullOrBlank() -> params.add("film_name=${URLEncoder.encode(effTitle, "UTF-8")}")
+            }
+            if (isTv) {
+                params.add("type=tv")
+                if (season != null) params.add("season_number=$season")
+                if (episode != null) params.add("episode_number=$episode")
+            } else {
+                params.add("type=movie")
+            }
+            params.add("languages=VI,EN")
+            params.add("subs_per_page=20")
+            val jsonText = httpGetText(client, "https://api.subdl.com/api/v1/subtitles?${params.joinToString("&")}")
+            if (!jsonText.isNullOrBlank()) {
+                val arr = runCatching { JSONObject(jsonText).optJSONArray("subtitles") }.getOrNull()
+                if (arr != null) {
+                    var viCount = 0
+                    var enCount = 0
+                    for (i in 0 until arr.length()) {
+                        if (viCount >= TARGET_SD_VI && enCount >= TARGET_SD_EN) break
+                        val o = arr.optJSONObject(i) ?: continue
+                        val code = normalizeLang(o.optString("lang").ifBlank { o.optString("language") })
+                        if (code == "vi" && viCount >= TARGET_SD_VI) continue
+                        if (code == "en" && enCount >= TARGET_SD_EN) continue
+                        if (code != "vi" && code != "en") continue
+                        val rawUrl = o.optString("url").ifBlank { o.optString("download_url") }
+                        if (rawUrl.isBlank()) continue
+                        val full = when {
+                            rawUrl.startsWith("http") -> rawUrl
+                            rawUrl.startsWith("/") -> "https://dl.subdl.com$rawUrl"
+                            else -> "https://dl.subdl.com/$rawUrl"
+                        }
+                        val hosted = extractAndHostSubtitle(client, full, mapOf("Referer" to "https://subdl.com/"), season, episode, "SubDL") ?: continue
+                        if (code == "vi") {
+                            viCount++
+                            out.add(SubCandidate("vi", "Tiếng Việt #$viCount [SubDL]", hosted, "SubDL", 145 - viCount))
+                        } else {
+                            enCount++
+                            out.add(SubCandidate("en", "English #$enCount [SubDL]", hosted, "SubDL", 95 - enCount))
+                        }
+                    }
+                    if (out.isNotEmpty()) return out
+                }
+            }
+        }
+
+        val pageBase = resolveSubDLPageUrl(client, effImdb, effTitle, effYear, isTv) ?: return out
+        val cleanBase = pageBase.trimEnd('/')
+        var viCount = 0
+        for (dl in scrapeSubDLLangLinks(client, "$cleanBase/vietnamese", episode)) {
+            if (viCount >= TARGET_SD_VI) break
+            val hosted = extractAndHostSubtitle(client, dl, mapOf("Referer" to "$cleanBase/vietnamese"), season, episode, "SubDL") ?: continue
+            viCount++
+            out.add(SubCandidate("vi", "Tiếng Việt #$viCount [SubDL]", hosted, "SubDL", 140 - viCount))
+        }
+        var enCount = 0
+        for (dl in scrapeSubDLLangLinks(client, "$cleanBase/english", episode)) {
+            if (enCount >= TARGET_SD_EN) break
+            val hosted = extractAndHostSubtitle(client, dl, mapOf("Referer" to "$cleanBase/english"), season, episode, "SubDL") ?: continue
+            enCount++
+            out.add(SubCandidate("en", "English #$enCount [SubDL]", hosted, "SubDL", 90 - enCount))
+        }
+        return out
+    }
+
+    private fun resolveSubDLPageUrl(
+        client: OkHttpClient,
+        imdbId: String?,
+        title: String?,
+        year: Int?,
+        isTv: Boolean
+    ): String? {
+        val queries = ArrayList<String>(3)
+        if (!imdbId.isNullOrBlank()) queries.add(imdbId)
+        if (!title.isNullOrBlank()) {
+            val clean = title.replace(Regex("""\s*\((?:19|20)\d{2}\)\s*$"""), "").trim()
+            if (year != null && year > 1900) queries.add("$clean $year")
+            queries.add(clean)
+        }
+        val kindPath = if (isTv) "tv" else "movie"
+        for (q in queries.distinct()) {
+            val encoded = URLEncoder.encode(q, "UTF-8")
+            val html = httpGetText(client, "https://subdl.com/search/$encoded") ?: continue
+            val candidates = Regex("""href="(https://subdl\.com/subtitle/sd[^"'\s]+|/subtitle/sd[^"'\s]+)"""")
+                .findAll(html)
+                .map { m ->
+                    val u = m.groupValues[1]
+                    if (u.startsWith("http")) u else "https://subdl.com$u"
+                }
+                .distinct()
+                .toList()
+            if (candidates.isEmpty()) continue
+            return candidates.firstOrNull { isTv && it.contains("/tv/") }
+                ?: candidates.firstOrNull { !isTv && !it.contains("/tv/") }
+                ?: candidates.firstOrNull { it.contains("/$kindPath/") }
+                ?: candidates.first()
+        }
+        return null
+    }
+
+    private fun scrapeSubDLLangLinks(client: OkHttpClient, pageUrl: String, episode: Int?): List<String> {
+        val html = httpGetText(client, pageUrl) ?: return emptyList()
+        val matches = Regex("""href="(https://dl\.subdl\.com/subtitle/[^"'\s]+)"""")
+            .findAll(html).toList()
+        val scored = ArrayList<Pair<Int, String>>(matches.size)
+        val epTag = episode?.let { "e" + it.toString().padStart(2, '0') }
+        for (m in matches) {
+            val dl = m.groupValues[1]
+            val ctx = html.substring((m.range.first - 500).coerceAtLeast(0), m.range.first).lowercase()
+            var score = 10
+            if (epTag != null && (ctx.contains(epTag) || ctx.contains("complete"))) score += 50
+            if (ctx.contains("hearing impaired") || ctx.contains("sdh")) score -= 5
+            scored.add(score to dl)
+        }
+        return scored.sortedByDescending { it.first }.map { it.second }
+    }
+}
+
 class VidnetProvider : MainAPI() {
     override var mainUrl = VIDROCK_BASE_URL
     override var name = "Vidnet"
@@ -600,7 +1175,19 @@ class VidnetProvider : MainAPI() {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
 
+    private data class VnCachedMeta(val imdbId: String, val title: String, val year: Int?)
+
     private val imdbCache = ConcurrentHashMap<Int, String>()
+    private val metaCache = ConcurrentHashMap<Int, VnCachedMeta>()
+
+    private val subHttpClient: OkHttpClient by lazy {
+        app.baseClient.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
 
     private val blockedWebViewDomains = listOf(
         "acscdn.com",
@@ -772,6 +1359,7 @@ class VidnetProvider : MainAPI() {
                 json.optString("first_air_date")
             }
             val year = date.take(4).toIntOrNull()
+            metaCache[ref.id] = VnCachedMeta(imdbId = imdbId, title = title, year = year)
             val canonicalUrl = vnDetailUrl(ref.type, ref.id)
 
             if (ref.type == "movie") {
@@ -843,7 +1431,7 @@ class VidnetProvider : MainAPI() {
     }
 
     // =========================================================================
-    // Subtitles (Vidrock sub.vdrk.site v2 + v1, plus OpenSubtitles)
+    // Subtitles (Vidrock sub.vdrk.site v2 + v1, plus parallel OpenSubtitles & SubDL)
     // =========================================================================
 
     private fun appendSubExtFragment(url: String, formatHint: String = "vtt"): String {
@@ -870,11 +1458,7 @@ class VidnetProvider : MainAPI() {
         return label to appendSubExtFragment(resolved, "vtt")
     }
 
-    private suspend fun loadVidrockSubtitles(
-        ref: VnMediaRef,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        seenSubs: HashSet<String>
-    ): Int {
+    private suspend fun fetchVidrockSubtitles(ref: VnMediaRef): List<Pair<String, String>> {
         val path = if (ref.type == "tv") {
             "tv/${ref.id}/${ref.season}/${ref.episode}"
         } else {
@@ -924,117 +1508,7 @@ class VidnetProvider : MainAPI() {
                 }
             }.onFailure { rethrowIfCancellation(it) }
         }
-
-        // Prioritize Vietnamese & English first, limit excessive duplicate language spam
-        val sorted = collected.sortedBy { (lbl, _) ->
-            val l = lbl.lowercase()
-            when {
-                l.contains("viet") || l == "vi" -> 0
-                l.contains("eng") || l == "en" -> 1
-                else -> 2
-            }
-        }
-
-        var added = 0
-        val langCounts = HashMap<String, Int>()
-        for ((lbl, url) in sorted) {
-            if (!seenSubs.add(url)) continue
-            val normLang = lbl.lowercase().replace(Regex("""[\d\s\-_().:]+"""), "").take(10)
-            val cnt = langCounts[normLang] ?: 0
-            if (cnt >= 5) continue
-            langCounts[normLang] = cnt + 1
-
-            subtitleCallback.invoke(SubtitleFile(lbl, url))
-            added++
-        }
-        return added
-    }
-
-    private suspend fun loadOpenSubtitles(
-        ref: VnMediaRef,
-        imdbId: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        seenSubs: HashSet<String>
-    ): Int {
-        if (imdbId.isBlank()) return 0
-        var added = 0
-        val cleanId = imdbId.removePrefix("tt").trimStart('0').ifEmpty { imdbId.removePrefix("tt") }
-        val osHeaders = mapOf(
-            "User-Agent" to "trailers.to-UA",
-            "X-User-Agent" to "trailers.to-UA"
-        )
-
-        val candidates = mutableListOf<Triple<String, String, String>>()
-
-        for ((langCode, langLabel) in listOf("vie" to "Vietnamese", "eng" to "English")) {
-            runCatching {
-                val url = if (ref.type == "tv" && ref.season != null && ref.episode != null) {
-                    "https://rest.opensubtitles.org/search/episode-${ref.episode}/imdbid-$cleanId/season-${ref.season}/sublanguageid-$langCode"
-                } else {
-                    "https://rest.opensubtitles.org/search/imdbid-$cleanId/sublanguageid-$langCode"
-                }
-                val res = app.get(url, headers = osHeaders, timeout = 8L).text.trim()
-                if (!res.startsWith("[")) return@runCatching
-                val arr = JSONArray(res)
-                val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
-                    .sortedBy { obj ->
-                        when (obj.optString("SubFormat", "").lowercase()) {
-                            "srt", "vtt" -> 0
-                            else -> 1
-                        }
-                    }
-                for (item in items.take(5)) {
-                    val rawLink = item.optString("SubDownloadLink", "").trim()
-                    if (!rawLink.startsWith("http")) continue
-                    val direct = rawLink
-                        .replace("/filead/", "/subencoding-utf8/filead/")
-                        .replace("/file/", "/subencoding-utf8/file/")
-                        .removeSuffix(".gz")
-                    val fmt = item.optString("SubFormat", "srt")
-                    val rel = item.optString("MovieReleaseName", "").trim().take(28)
-                    val lName = item.optString("LanguageName", langLabel).trim()
-                    candidates.add(Triple(lName, rel, appendSubExtFragment(direct, fmt)))
-                }
-            }.onFailure { rethrowIfCancellation(it) }
-        }
-
-        runCatching {
-            val stremioUrl = if (ref.type == "tv" && ref.season != null && ref.episode != null) {
-                "https://opensubtitles-v3.strem.io/subtitles/series/$imdbId:${ref.season}:${ref.episode}.json"
-            } else {
-                "https://opensubtitles-v3.strem.io/subtitles/movie/$imdbId.json"
-            }
-            val body = app.get(stremioUrl, headers = mapOf("User-Agent" to userAgent), timeout = 8L).text.trim()
-            if (!body.startsWith("{")) return@runCatching
-            val arr = JSONObject(body).optJSONArray("subtitles") ?: return@runCatching
-            var viCount = 0
-            var enCount = 0
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val subUrl = o.optString("url", "").trim()
-                if (!subUrl.startsWith("http")) continue
-                val l = o.optString("lang", "").lowercase()
-                val rel = o.optString("releaseGroup", "").trim().take(28)
-                when {
-                    (l == "vie" || l == "vi") && viCount < 4 -> {
-                        candidates.add(Triple("Vietnamese", rel, appendSubExtFragment(subUrl, "srt")))
-                        viCount++
-                    }
-                    (l == "eng" || l == "en") && enCount < 4 -> {
-                        candidates.add(Triple("English", rel, appendSubExtFragment(subUrl, "srt")))
-                        enCount++
-                    }
-                }
-            }
-        }.onFailure { rethrowIfCancellation(it) }
-
-        for ((langLbl, rel, url) in candidates) {
-            if (!seenSubs.add(url)) continue
-            val label = if (rel.isNotBlank()) "$langLbl (OpenSubtitles: $rel)" else "$langLbl (OpenSubtitles)"
-            subtitleCallback.invoke(SubtitleFile(label, url))
-            added++
-        }
-        return added
+        return collected
     }
 
     // =========================================================================
@@ -1585,39 +2059,98 @@ class VidnetProvider : MainAPI() {
             return false
         }
 
-        var imdbId = imdbCache[ref.id] ?: ""
-        if (imdbId.isBlank()) {
-            runCatching {
-                val json = tmdbGet("/${ref.type}/${ref.id}?append_to_response=external_ids")
-                imdbId = json.optString("imdb_id", "").ifBlank {
-                    json.optJSONObject("external_ids")?.optString("imdb_id", "") ?: ""
-                }
-                if (imdbId.startsWith("tt")) {
-                    imdbCache[ref.id] = imdbId
-                }
-            }.onFailure { rethrowIfCancellation(it) }
-        }
-
-        val seenSubs = HashSet<String>()
-        var subCount = loadVidrockSubtitles(ref, subtitleCallback, seenSubs)
-        subCount += loadOpenSubtitles(ref, imdbId, subtitleCallback, seenSubs)
-        if (subCount > 0) {
-            ClipboardLogger.logAndCopy("Subtitles", "Đã nạp $subCount phụ đề (Vidrock + OpenSubtitles)")
-        }
-
+        val subPool = Executors.newFixedThreadPool(3)
         var emitted = 0
+        var subCount = 0
         val emittedUrls = HashSet<String>()
+        val seenSubs = HashSet<String>()
 
         try {
-            // 1. Primary: Direct Vidrock API + native AES-256-GCM decryption
+            val cachedMeta = metaCache[ref.id]
+            var imdbId = cachedMeta?.imdbId?.takeIf { it.isNotBlank() } ?: imdbCache[ref.id].orEmpty()
+            var metaTitle = cachedMeta?.title?.takeIf { it.isNotBlank() }
+            var metaYear = cachedMeta?.year
+
+            if (imdbId.isBlank() || metaTitle.isNullOrBlank()) {
+                val resolved = VidnetSubtitles.resolveMetaFromTmdb(
+                    subHttpClient,
+                    ref.id.toString(),
+                    metaTitle,
+                    ref.type == "tv"
+                )
+                if (imdbId.isBlank() && !resolved.first.isNullOrBlank()) {
+                    imdbId = resolved.first.orEmpty()
+                }
+                if (metaTitle.isNullOrBlank()) metaTitle = resolved.second
+                if (metaYear == null) metaYear = resolved.third
+                if (imdbId.startsWith("tt")) imdbCache[ref.id] = imdbId
+            }
+
+            // 1. Chạy song song OpenSubtitles (2 VI + 1 EN) & SubDL (2 VI + 1 EN) ngay từ đầu
+            val extSubFutures = VidnetSubtitles.submitAll(
+                subPool,
+                subHttpClient,
+                imdbId.takeIf { it.isNotBlank() },
+                ref.id.toString(),
+                metaTitle,
+                metaYear,
+                ref.season,
+                ref.episode,
+                ref.type == "tv"
+            )
+
+            // 2. Lấy phụ đề gốc Vidrock + các server stream Vidrock.net (không dùng server backup ngoài)
+            val vidrockSubs = fetchVidrockSubtitles(ref)
             val apiSources = fetchVidrockApiSources(ref)
+
+            // 3. Gom & sắp xếp phụ đề: Tiếng Việt (OpenSubs/SubDL + Vidrock) -> English -> ngôn ngữ khác
+            val extSubs = VidnetSubtitles.collectAndSort(extSubFutures)
+            for (sub in extSubs.filter { it.langCode == "vi" }) {
+                if (seenSubs.add(sub.url)) {
+                    subtitleCallback.invoke(SubtitleFile(sub.label, sub.url))
+                    subCount++
+                }
+            }
+            for ((lbl, url) in vidrockSubs.filter { VidnetSubtitles.isVietnameseLabel(it.first) }) {
+                if (seenSubs.add(url)) {
+                    subtitleCallback.invoke(SubtitleFile(lbl, url))
+                    subCount++
+                }
+            }
+            for (sub in extSubs.filter { it.langCode == "en" }) {
+                if (seenSubs.add(sub.url)) {
+                    subtitleCallback.invoke(SubtitleFile(sub.label, sub.url))
+                    subCount++
+                }
+            }
+            for ((lbl, url) in vidrockSubs.filter { VidnetSubtitles.isEnglishLabel(it.first) }.take(2)) {
+                if (seenSubs.add(url)) {
+                    subtitleCallback.invoke(SubtitleFile(lbl, url))
+                    subCount++
+                }
+            }
+            val langCounts = HashMap<String, Int>()
+            for ((lbl, url) in vidrockSubs.filter { !VidnetSubtitles.isVietnameseLabel(it.first) && !VidnetSubtitles.isEnglishLabel(it.first) }) {
+                if (!seenSubs.add(url)) continue
+                val normLang = lbl.lowercase().replace(Regex("""[\d\s\-_().:]+"""), "").take(10)
+                val cnt = langCounts[normLang] ?: 0
+                if (cnt >= 5) continue
+                langCounts[normLang] = cnt + 1
+                subtitleCallback.invoke(SubtitleFile(lbl, url))
+                subCount++
+            }
+            if (subCount > 0) {
+                ClipboardLogger.logAndCopy("Subtitles", "Đã nạp $subCount phụ đề (OpenSubs/SubDL + Vidrock)")
+            }
+
+            // 4. Kiểm tra và phát các luồng Vidrock.net
             for (src in apiSources) {
                 if (probeAndEmitVidrockSource(src, emittedUrls, callback)) {
                     emitted++
                 }
             }
 
-            // 2. Fallback only if direct API returned 0 live streams: Vidrock WebView sniff
+            // 5. Fallback WebView chỉ khi API Vidrock trả về 0 luồng sống (chỉ sniff trên vidrock.net)
             if (emitted == 0) {
                 val embedUrl = if (ref.type == "movie") {
                     "$VIDROCK_BASE_URL/movie/${ref.id}"
@@ -1654,6 +2187,8 @@ class VidnetProvider : MainAPI() {
         } catch (e: Exception) {
             rethrowIfCancellation(e)
             ClipboardLogger.logAndCopy("Exception", "${e.javaClass.simpleName}: ${e.message}")
+        } finally {
+            subPool.shutdownNow()
         }
 
         ClipboardLogger.logAndCopy(
