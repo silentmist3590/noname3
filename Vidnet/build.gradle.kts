@@ -3,7 +3,7 @@ cloudstream {
     description = "Vidnet provider from vidrock.net with AES-GCM decryption, PNG-TS proxy and auto-copy debug logs"
     authors = listOf("silentmist3590")
     status = 1
-    version = 1
+    version = 2
     tvTypes = listOf("Movie", "TvSeries")
     requiresResources = false
     language = "en"
