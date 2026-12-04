@@ -57,7 +57,7 @@ class RophimProvider : MainAPI() {
     companion object {
         private const val EMBED_BASE = "https://api.clubc.org"
         private const val XOR_KEY = "mySecretKey2024"
-        private const val DEFAULT_SUBDL_API_KEY = ""
+        private const val DEFAULT_SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
     }
 
     private val ua =
