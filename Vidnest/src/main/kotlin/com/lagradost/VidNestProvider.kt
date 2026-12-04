@@ -342,9 +342,8 @@ private object VidNestLocalProxy {
         }
         val parentBase = finalUrl.substringBeforeLast('/') + "/"
         val proxiedParent = "http://127.0.0.1:$p/d/$hkSeg/$b64Ref/${b64UrlEnc(parentBase)}/"
-        return Regex("""(<MPD\b[^>]*>)""", RegexOption.IGNORE_CASE).replaceFirst(cleanXml) { m ->
-            "${m.groupValues[1]}\n  <BaseURL>$proxiedParent</BaseURL>"
-        }
+        val mpdMatch = Regex("""(<MPD\b[^>]*>)""", RegexOption.IGNORE_CASE).find(cleanXml) ?: return cleanXml
+        return cleanXml.replaceRange(mpdMatch.range, "${mpdMatch.groupValues[1]}\n  <BaseURL>$proxiedParent</BaseURL>")
     }
 
     private fun params(raw: String): Map<String, String> =
@@ -2070,7 +2069,12 @@ class VidNestProvider : MainAPI() {
                             val finalUrl = if (st.rawUrl.contains(".m3u8", ignoreCase = true)) st.rawUrl else "${st.rawUrl}#file.m3u8"
                             val variants = if (!hasAudio && hasVariants) {
                                 runCatching {
-                                    M3u8Helper.generateM3u8(this.name, finalUrl, "$mainUrl/", playHeaders)
+                                    M3u8Helper.generateM3u8(
+                                        source = this.name,
+                                        streamUrl = finalUrl,
+                                        referer = "$mainUrl/",
+                                        headers = playHeaders
+                                    )
                                 }.getOrDefault(emptyList())
                             } else emptyList()
                             if (variants.isNotEmpty()) {
