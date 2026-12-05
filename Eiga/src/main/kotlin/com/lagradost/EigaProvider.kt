@@ -20,10 +20,10 @@ class EigaProvider : MainAPI() {
     override val mainPage = mainPageOf(
         "/movies?page=" to "Movies",
         "/tv-series?page=" to "TV-Series",
-        "/top/week" to "Top - Week",
-        "/top" to "Top - All time",
-        "/top/imdb" to "Top - IMDb",
-        "/top/tmdb" to "Top - TMDB"
+        "/top/week?page=" to "Top - Week",
+        "/top?page=" to "Top - All time",
+        "/top/imdb?page=" to "Top - IMDb",
+        "/top/tmdb?page=" to "Top - TMDB"
     )
 
     private val ua = "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
@@ -88,13 +88,12 @@ class EigaProvider : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
         return try {
-            val paged = request.data.endsWith("=")
-            if (!paged && page > 1) return newHomePageResponse(request.name, emptyList(), false)
-            val url = mainUrl + request.data + if (paged) page.toString() else ""
+            val url = mainUrl + request.data + page.toString()
             val doc = app.get(url, headers = mapOf("User-Agent" to ua)).document
             val items = doc.select("a.card").mapNotNull { it.toCard() }.distinctBy { it.url }
-            ClipboardLogger.log("Home", "${request.name} p$page -> ${items.size}")
-            newHomePageResponse(request.name, items, paged && items.isNotEmpty() && doc.selectFirst(".pager a:contains(Next)") != null)
+            val hasNext = items.isNotEmpty() && doc.select(".pager a").any { it.text().contains("Next", true) }
+            ClipboardLogger.log("Home", "${request.name} p$page -> ${items.size} hasNext=$hasNext")
+            newHomePageResponse(request.name, items, hasNext)
         } catch (t: Throwable) {
             ClipboardLogger.log("Home", "loi: $t")
             null
