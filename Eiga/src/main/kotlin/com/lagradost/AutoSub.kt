@@ -7,6 +7,9 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import android.provider.MediaStore
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.app
@@ -176,11 +179,29 @@ object AutoSub {
         File(d, "done").writeText("1")
         // luu ra thu muc Download/Eiga
         val safe = title.replace(Regex("""[\\/:*?"<>|]"""), " ").trim().ifBlank { key }
+        var savedCount = 0
         d.listFiles()?.filter { it.name.endsWith(".srt") }?.forEach { f ->
             val code = f.name.removeSuffix(".srt").removePrefix("orig_")
             export(ctx, "$safe [$key] $code.srt", f.readBytes())
+            savedCount++
         }
         ClipboardLogger.log("AutoSub", "xong $key, da luu vao Download/Eiga")
+        notifyDone(title, savedCount)
+    }
+
+    private fun notifyDone(title: String, savedCount: Int) {
+        try {
+            val act = com.lagradost.cloudstream3.CommonActivity.activity ?: return
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    Toast.makeText(
+                        act,
+                        "Eiga: da tao xong phu de cho \"$title\" ($savedCount file, da luu vao Download/Eiga)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {}
     }
 
     private fun readTsv(f: File): Pair<String, List<Line>> {
