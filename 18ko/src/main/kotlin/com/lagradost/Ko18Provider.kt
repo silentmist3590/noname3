@@ -1,11 +1,11 @@
 package com.lagradost
 
 import com.fasterxml.jackson.annotation.JsonProperty
+import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
-import com.lagradost.cloudstream3.utils.AppUtils.parseJson
-import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.nodes.Element
 
@@ -28,6 +28,9 @@ class Ko18Provider : MainAPI() {
 
     private val ua =
         "Mozilla/5.0 (Linux; Android 13; Pixel 7 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+    private val koMapper = jacksonObjectMapper()
+        .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
 
     private data class LinkData(
         @JsonProperty("eps") val eps: List<Long> = emptyList(),
@@ -121,7 +124,7 @@ class Ko18Provider : MainAPI() {
                 "$mainUrl/_ajax/search?q=" + java.net.URLEncoder.encode(query, "UTF-8"),
                 headers = mapOf("User-Agent" to ua, "X-Requested-With" to "XMLHttpRequest")
             ).text
-            parseJson<SearchResp>(res).results.orEmpty().mapNotNull { r ->
+            koMapper.readValue(res, SearchResp::class.java).results.orEmpty().mapNotNull { r ->
                 val slug = r.slug ?: return@mapNotNull null
                 val title = r.title ?: return@mapNotNull null
                 val url = "$mainUrl/$slug"
@@ -180,17 +183,19 @@ class Ko18Provider : MainAPI() {
             }
             ClipboardLogger.log("Load", "$slug series=$isSeries eps=${map.size} imdb=$imdb tmdb=$tmdb")
 
-            fun data(ep: Ep?) = LinkData(
-                eps = ep?.ids ?: emptyList(),
-                slug = slug,
-                title = title,
-                year = year,
-                imdb = imdb,
-                tmdb = tmdb,
-                season = ep?.ss,
-                episode = ep?.no,
-                series = isSeries
-            ).toJson()
+            fun data(ep: Ep?) = koMapper.writeValueAsString(
+                LinkData(
+                    eps = ep?.ids ?: emptyList(),
+                    slug = slug,
+                    title = title,
+                    year = year,
+                    imdb = imdb,
+                    tmdb = tmdb,
+                    season = ep?.ss,
+                    episode = ep?.no,
+                    series = isSeries
+                )
+            )
 
             if (isSeries) {
                 val episodes = map.values.map { e ->
@@ -212,7 +217,9 @@ class Ko18Provider : MainAPI() {
                     title,
                     pageUrl,
                     TvType.Movie,
-                    LinkData(eps = all, slug = slug, title = title, year = year, imdb = imdb, tmdb = tmdb).toJson()
+                    koMapper.writeValueAsString(
+                        LinkData(eps = all, slug = slug, title = title, year = year, imdb = imdb, tmdb = tmdb)
+                    )
                 ) {
                     this.posterUrl = poster
                     this.year = year
@@ -245,7 +252,7 @@ class Ko18Provider : MainAPI() {
         }
 
         try {
-            val d = parseJson<LinkData>(data)
+            val d = koMapper.readValue(data, LinkData::class.java)
             val ref = "$mainUrl/"
             val hdrs = mapOf("User-Agent" to ua, "Referer" to ref)
 
@@ -256,7 +263,7 @@ class Ko18Provider : MainAPI() {
                         "$mainUrl/api/v1/episodes/$id/sources?slug=${d.slug}",
                         headers = hdrs
                     ).text
-                    val s = parseJson<Sources>(res)
+                    val s = koMapper.readValue(res, Sources::class.java)
                     ClipboardLogger.log("Links", "ep=$id src=${s.sources?.size} (bo qua backup)")
                     s.sources.orEmpty().mapNotNull { it.file }.forEach { f ->
                         val u = if (Regex("""\.(m3u8)(\?|$)""").containsMatchIn(f)) f else f.trimEnd('/') + "/index.m3u8"
