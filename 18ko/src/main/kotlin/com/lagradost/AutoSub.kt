@@ -12,9 +12,9 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.widget.Toast
 import com.fasterxml.jackson.annotation.JsonProperty
+import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.app
-import com.lagradost.cloudstream3.utils.AppUtils.parseJson
-import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -493,6 +493,9 @@ object AutoSub {
     }
 
     // ---------- Groq ----------
+    private val groqMapper = jacksonObjectMapper()
+        .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+
     private data class WSeg(
         @JsonProperty("start") val start: Double? = null,
         @JsonProperty("end") val end: Double? = null,
@@ -547,7 +550,7 @@ object AutoSub {
             .addFormDataPart("temperature", "0")
             .build()
         val txt = groqPost("https://api.groq.com/openai/v1/audio/transcriptions", body) ?: return null
-        val r = parseJson<WResp>(txt)
+        val r = groqMapper.readValue(txt, WResp::class.java)
         val out = ArrayList<Line>()
         var lastText = ""
         var rep = 0
@@ -570,11 +573,13 @@ object AutoSub {
             var resp: String? = null
             for (attempt in 0 until 3) {
                 val model = pickModel() ?: return null
-                val json = mapOf(
-                    "model" to model,
-                    "temperature" to 0.2,
-                    "messages" to listOf(mapOf("role" to "user", "content" to prompt))
-                ).toJson()
+                val json = groqMapper.writeValueAsString(
+                    mapOf(
+                        "model" to model,
+                        "temperature" to 0.2,
+                        "messages" to listOf(mapOf("role" to "user", "content" to prompt))
+                    )
+                )
                 resp = groqPost(
                     "https://api.groq.com/openai/v1/chat/completions",
                     json.toRequestBody("application/json".toMediaType())
@@ -584,7 +589,7 @@ object AutoSub {
                 llmModel = null
             }
             if (resp == null) return null
-            val content = try { parseJson<ChatResp>(resp).choices?.firstOrNull()?.message?.content } catch (_: Throwable) { null }
+            val content = try { groqMapper.readValue(resp, ChatResp::class.java).choices?.firstOrNull()?.message?.content } catch (_: Throwable) { null }
             val map = HashMap<Int, String>()
             content?.lines()?.forEach { l ->
                 val m = Regex("""^\s*(\d+)\s*\|\s*(.*)$""").find(l)
