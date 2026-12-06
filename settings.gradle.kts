@@ -17,6 +17,7 @@ include(":Koddo")
 include(":Emv")
 include(":Rophim")
 include(":Eiga")
+include(":18ko")
 
 pluginManagement {
     repositories {
