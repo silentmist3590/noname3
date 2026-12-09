@@ -3,6 +3,10 @@ package com.lagradost.cloudstream3.plugins.vidnext
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.widget.Toast
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
@@ -207,13 +211,16 @@ class VidNextProProvider : MainAPI() {
         }
     }
 
-    private val customHeaders = mapOf(
+    private val pageHeaders = mapOf(
         "Referer" to "https://vidnext.pro/",
         "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
         "Origin" to "https://vidnext.pro",
         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language" to "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
     )
+
+    private val mediaUserAgent =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
     private val customCookies = mapOf(
         "cf_clearance" to ""
@@ -261,13 +268,19 @@ class VidNextProProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        val trace = StringBuilder()
+        trace.appendLine("EmbedURL: $embedUrl")
+        var emittedCount = 0
+        var hasHttpFailure = false
+
         return try {
             val response = app.get(
                 url = embedUrl,
-                headers = customHeaders,
+                headers = pageHeaders,
                 cookies = customCookies,
                 interceptor = cfKiller
             )
+            trace.appendLine("GET embed -> HTTP ${response.code}, finalUrl=${response.url}, len=${response.text.length}")
             val normalizedHtml = response.text.replace("\\/", "/")
             val doc = response.document
 
@@ -281,80 +294,93 @@ class VidNextProProvider : MainAPI() {
                 .toMutableList()
 
             if (discoveredStreams.isEmpty()) {
-                doc.select("iframe[src], iframe[data-src]").forEach { iframe ->
+                val iframes = doc.select("iframe[src], iframe[data-src]")
+                trace.appendLine("Nested iframes found: ${iframes.size}")
+                iframes.forEach { iframe ->
                     val frameSrc = iframe.attr("src").ifBlank { iframe.attr("data-src") }
                     if (frameSrc.isNotBlank() && !frameSrc.startsWith("about:")) {
                         val absFrame = fixUrl(frameSrc)
+                        trace.appendLine("Probing iframe: $absFrame")
                         runCatching {
-                            val subHtml = app.get(
+                            val subRes = app.get(
                                 url = absFrame,
-                                headers = customHeaders + ("Referer" to embedUrl),
+                                headers = pageHeaders + ("Referer" to embedUrl),
                                 cookies = customCookies,
                                 interceptor = cfKiller
-                            ).text.replace("\\/", "/")
+                            )
+                            trace.appendLine("Iframe HTTP ${subRes.code}, len=${subRes.text.length}")
+                            val subHtml = subRes.text.replace("\\/", "/")
                             streamRegex.findAll(subHtml).forEach { m ->
                                 if (!discoveredStreams.contains(m.value)) discoveredStreams += m.value
                             }
+                        }.onFailure { err ->
+                            trace.appendLine("Iframe error: ${err.message}")
                         }
                     }
                 }
             }
 
-            if (discoveredStreams.isNotEmpty()) {
-                discoveredStreams.forEachIndexed { idx, streamUrl ->
-                    val label = serverHints.getOrElse(idx) { "$name Server #${idx + 1}" }
-                    if (streamUrl.contains(".m3u8", ignoreCase = true)) {
-                        emitM3u8WithQualities(label, streamUrl, embedUrl, callback)
-                    } else {
-                        callback.invoke(
-                            newExtractorLink(
-                                source = label,
-                                name = "$label [Direct]",
-                                url = streamUrl,
-                                type = if (streamUrl.contains(".mpd", true)) ExtractorLinkType.DASH else ExtractorLinkType.VIDEO
-                            ) {
-                                this.referer = embedUrl
-                                this.headers = customHeaders
-                                this.quality = Qualities.Unknown.value
-                            }
-                        )
-                    }
-                }
-            } else {
+            if (discoveredStreams.isEmpty()) {
+                trace.appendLine("Running WebViewResolver on: $embedUrl")
                 val resolver = WebViewResolver(
-                    interceptUrl = Regex("\\.(m3u8|mp4|mpd|vtt|srt)", RegexOption.IGNORE_CASE),
-                    additionalUrls = listOf(Regex("vidnext|stream|cdn|hls|sub", RegexOption.IGNORE_CASE)),
-                    userAgent = customHeaders["User-Agent"],
+                    interceptUrl = Regex("\\.(m3u8|mp4|mpd)(\\?.*)?$", RegexOption.IGNORE_CASE),
+                    additionalUrls = listOf(Regex("vidnext|stream|cdn|hls|manifest|playlist|master", RegexOption.IGNORE_CASE)),
+                    userAgent = pageHeaders["User-Agent"],
                     useOkhttp = false,
-                    timeout = 18_000L
+                    script = "setTimeout(function(){var b=document.querySelector('video,.play,[class*=play],button');if(b)b.click();},800);",
+                    timeout = 20_000L
                 )
                 val resolvedDoc = app.get(
                     url = embedUrl,
-                    headers = customHeaders,
+                    headers = pageHeaders,
                     cookies = customCookies,
                     interceptor = resolver
                 )
                 val sniffedUrl = resolvedDoc.url
-                if (sniffedUrl.contains(".m3u8", ignoreCase = true)) {
-                    emitM3u8WithQualities(
-                        sourceLabel = serverHints.firstOrNull() ?: name,
-                        masterUrl = sniffedUrl,
-                        refererUrl = embedUrl,
+                trace.appendLine("WebViewResolver result URL: $sniffedUrl")
+                if (sniffedUrl.isNotBlank() &&
+                    sniffedUrl != embedUrl &&
+                    !sniffedUrl.contains(".vtt", ignoreCase = true) &&
+                    !sniffedUrl.contains(".srt", ignoreCase = true)
+                ) {
+                    discoveredStreams += sniffedUrl
+                }
+            }
+
+            trace.appendLine("Discovered streams (${discoveredStreams.size}): ${discoveredStreams.joinToString()}")
+
+            discoveredStreams.distinct().forEachIndexed { idx, streamUrl ->
+                val label = serverHints.getOrElse(idx) { "$name Server #${idx + 1}" }
+                val (workingReferer, workingHeaders, preflightCode) = resolveWorkingPlaybackHeaders(
+                    streamUrl = streamUrl,
+                    embedUrl = embedUrl,
+                    trace = trace
+                )
+                if (preflightCode !in 200..299 && preflightCode != -1) {
+                    hasHttpFailure = true
+                }
+                if (streamUrl.contains(".m3u8", ignoreCase = true)) {
+                    emittedCount += emitM3u8WithQualities(
+                        sourceLabel = label,
+                        masterUrl = streamUrl,
+                        refererUrl = workingReferer,
+                        playbackHeaders = workingHeaders,
                         callback = callback
                     )
-                } else if (sniffedUrl.contains(".mp4", ignoreCase = true) || sniffedUrl.contains(".mpd", ignoreCase = true)) {
+                } else {
                     callback.invoke(
                         newExtractorLink(
-                            source = name,
-                            name = "$name - WebView Direct",
-                            url = sniffedUrl,
-                            type = if (sniffedUrl.contains(".mpd", true)) ExtractorLinkType.DASH else ExtractorLinkType.VIDEO
+                            source = label,
+                            name = "$label [Direct]",
+                            url = streamUrl,
+                            type = if (streamUrl.contains(".mpd", true)) ExtractorLinkType.DASH else ExtractorLinkType.VIDEO
                         ) {
-                            this.referer = embedUrl
-                            this.headers = customHeaders
+                            this.referer = workingReferer
+                            this.headers = workingHeaders
                             this.quality = Qualities.Unknown.value
                         }
                     )
+                    emittedCount++
                 }
             }
 
@@ -375,22 +401,71 @@ class VidNextProProvider : MainAPI() {
                 season = season,
                 episode = episode,
                 subtitleCallback = subtitleCallback,
-                onError = { tag, err -> copyErrorToClipboard(tag, err, embedUrl) }
+                onError = { tag, err ->
+                    trace.appendLine("Sub error [$tag]: ${err.message}")
+                    copyErrorToClipboard(tag, err, embedUrl)
+                }
             )
 
-            true
+            trace.appendLine("Total emitted links: $emittedCount")
+            if (emittedCount == 0) {
+                trace.appendLine("HTML snippet:\n${normalizedHtml.take(600)}")
+            }
+            copyLogToClipboard(
+                tag = if (emittedCount == 0 || hasHttpFailure) "loadLinks_ERROR" else "loadLinks_OK",
+                content = trace.toString(),
+                showToastNotice = (emittedCount == 0 || hasHttpFailure)
+            )
+
+            emittedCount > 0
         } catch (t: Throwable) {
-            copyErrorToClipboard("loadLinks", t, embedUrl)
+            trace.appendLine("Exception: ${t.message}")
+            copyErrorToClipboard("loadLinks", t, trace.toString())
             throw ErrorLoadingException("VidNext LoadLinks failed: ${t.message}")
         }
+    }
+
+    private suspend fun resolveWorkingPlaybackHeaders(
+        streamUrl: String,
+        embedUrl: String,
+        trace: StringBuilder
+    ): Triple<String, Map<String, String>, Int> {
+        val candidates = listOf(
+            "" to mapOf("User-Agent" to mediaUserAgent),
+            embedUrl to mapOf("User-Agent" to mediaUserAgent, "Referer" to embedUrl),
+            "$mainUrl/" to mapOf(
+                "User-Agent" to mediaUserAgent,
+                "Referer" to "$mainUrl/",
+                "Origin" to mainUrl
+            )
+        )
+        var lastCode = -1
+        for ((ref, hdrs) in candidates) {
+            val probe = runCatching {
+                app.get(
+                    url = streamUrl,
+                    headers = hdrs + ("Range" to "bytes=0-511"),
+                    cookies = customCookies
+                )
+            }
+            val code = probe.getOrNull()?.code ?: -1
+            lastCode = code
+            trace.appendLine("Preflight [${ref.ifBlank { "no-referer" }}] -> HTTP $code for ${streamUrl.take(90)}")
+            if (code in 200..299) {
+                return Triple(ref, hdrs, code)
+            }
+        }
+        return Triple(embedUrl, mapOf("User-Agent" to mediaUserAgent), lastCode)
     }
 
     private suspend fun emitM3u8WithQualities(
         sourceLabel: String,
         masterUrl: String,
         refererUrl: String,
+        playbackHeaders: Map<String, String>,
         callback: (ExtractorLink) -> Unit
-    ) {
+    ): Int {
+        var count = 0
         callback.invoke(
             newExtractorLink(
                 source = sourceLabel,
@@ -399,13 +474,14 @@ class VidNextProProvider : MainAPI() {
                 type = ExtractorLinkType.M3U8
             ) {
                 this.referer = refererUrl
-                this.headers = customHeaders
+                this.headers = playbackHeaders
                 this.quality = Qualities.Unknown.value
             }
         )
+        count++
 
         runCatching {
-            val playlist = app.get(masterUrl, headers = customHeaders + ("Referer" to refererUrl)).text
+            val playlist = app.get(masterUrl, headers = playbackHeaders, cookies = customCookies).text
             val lines = playlist.lines()
             var pendingResHeight: Int? = null
             val baseDir = masterUrl.substringBeforeLast('/')
@@ -439,33 +515,49 @@ class VidNextProProvider : MainAPI() {
                             type = ExtractorLinkType.M3U8
                         ) {
                             this.referer = refererUrl
-                            this.headers = customHeaders
+                            this.headers = playbackHeaders
                             this.quality = qualityVal
                         }
                     )
+                    count++
                     pendingResHeight = null
                 }
             }
         }
+        return count
     }
 
     companion object {
+        private const val LOG_TAG = "VidNextPro"
+
         @Volatile
         var appContext: Context? = null
     }
 
+    private fun copyLogToClipboard(tag: String, content: String, showToastNotice: Boolean = false) {
+        val report = "[CS4 VidNextPro] [$tag]\n$content"
+        Log.d(LOG_TAG, report)
+        val ctx = appContext ?: return
+        Handler(Looper.getMainLooper()).post {
+            runCatching {
+                val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.setPrimaryClip(ClipData.newPlainText("CS4_Log", report))
+                if (showToastNotice) {
+                    Toast.makeText(ctx, "CS4: Đã copy log [$tag] vào Clipboard", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure { err ->
+                Log.e(LOG_TAG, "Clipboard copy failed", err)
+            }
+        }
+    }
+
     private fun copyErrorToClipboard(tag: String, error: Throwable, extra: String = "") {
         val report = buildString {
-            appendLine("[CS4 VidNextPro] [$tag] ${error.message ?: "Unknown error"}")
+            appendLine("${error.message ?: "Unknown error"}")
             if (extra.isNotBlank()) appendLine("Context: $extra")
             appendLine(error.stackTraceToString())
         }
-        try {
-            val ctx = appContext ?: return
-            val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            clipboard?.setPrimaryClip(ClipData.newPlainText("CS4_Error_Log", report))
-        } catch (_: Throwable) {
-            // Bỏ qua nếu đang chạy trên luồng nền không có Looper
-        }
+        Log.e(LOG_TAG, "[$tag] $report")
+        copyLogToClipboard(tag, report, showToastNotice = true)
     }
 }
