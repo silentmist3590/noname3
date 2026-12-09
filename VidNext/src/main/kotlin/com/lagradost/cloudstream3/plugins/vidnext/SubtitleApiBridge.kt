@@ -8,8 +8,8 @@ import org.json.JSONObject
 
 object SubtitleApiBridge {
     private const val LANGUAGES = "vi,en"
-    private const val OPENSUBTITLES_API_KEY = "" // Điền Api-Key nếu dùng OpenSubtitles
-    private const val SUBDL_API_KEY = ""         // Điền API Key nếu dùng SubDL
+    private const val OPENSUBTITLES_API_KEY = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6" // Điền Api-Key nếu dùng OpenSubtitles
+    private const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"         // Điền API Key nếu dùng SubDL
 
     suspend fun fetchExternalSubtitles(
         tmdbOrImdbId: String,
