@@ -18,6 +18,7 @@ include(":Emv")
 include(":Rophim")
 include(":Eiga")
 include(":18ko")
+include(":VidNext")
 
 pluginManagement {
     repositories {
