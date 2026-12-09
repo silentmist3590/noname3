@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class VidNextProPlugin : Plugin() {
     override fun load(context: Context) {
+        VidNextProProvider.appContext = context.applicationContext
         registerMainAPI(VidNextProProvider())
     }
 }
