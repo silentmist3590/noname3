@@ -7,8 +7,6 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
-import com.lagradost.cloudstream3.utils.AppUtils.parseJson
-import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import java.net.URLEncoder
 import org.json.JSONObject
 
@@ -18,7 +16,28 @@ data class VidNextData(
     val isSeries: Boolean = false,
     val season: Int? = null,
     val episode: Int? = null
-)
+) {
+    fun toJsonString(): String = JSONObject().apply {
+        tmdbId?.let { put("tmdbId", it) }
+        imdbId?.let { put("imdbId", it) }
+        put("isSeries", isSeries)
+        season?.let { put("season", it) }
+        episode?.let { put("episode", it) }
+    }.toString()
+
+    companion object {
+        fun fromJson(raw: String): VidNextData? = runCatching {
+            val obj = JSONObject(raw)
+            VidNextData(
+                tmdbId = obj.optString("tmdbId").takeIf { it.isNotBlank() },
+                imdbId = obj.optString("imdbId").takeIf { it.isNotBlank() },
+                isSeries = obj.optBoolean("isSeries", false),
+                season = if (obj.has("season")) obj.optInt("season") else null,
+                episode = if (obj.has("episode")) obj.optInt("episode") else null
+            )
+        }.getOrNull()
+    }
+}
 
 class VidNextProProvider : MainAPI() {
     override var mainUrl = "https://vidnext.pro"
@@ -54,7 +73,6 @@ class VidNextProProvider : MainAPI() {
         val clean = query.trim()
         if (clean.isBlank()) return emptyList()
 
-        // Cho phép tìm trực tiếp theo TMDB ID (số) hoặc IMDb ID (tt...)
         if (clean.all { it.isDigit() } || clean.startsWith("tt", ignoreCase = true)) {
             return listOf(
                 newMovieSearchResponse(
@@ -83,7 +101,7 @@ class VidNextProProvider : MainAPI() {
                 val payload = VidNextData(
                     tmdbId = id.takeIf { it.all(Char::isDigit) },
                     imdbId = id.takeIf { it.startsWith("tt", true) }
-                ).toJson()
+                ).toJsonString()
                 return newMovieLoadResponse(
                     name = "VidNext #$id",
                     url = url,
@@ -121,7 +139,7 @@ class VidNextProProvider : MainAPI() {
                                 isSeries = true,
                                 season = seasonNum,
                                 episode = epNum
-                            ).toJson()
+                            ).toJsonString()
                             add(
                                 newEpisode(epData) {
                                     this.name = epObj.optString("title", "Episode $epNum")
@@ -146,7 +164,7 @@ class VidNextProProvider : MainAPI() {
                     tmdbId = tmdbId,
                     imdbId = imdbId,
                     isSeries = false
-                ).toJson()
+                ).toJsonString()
                 newMovieLoadResponse(title, url, TvType.Movie, movieData) {
                     this.posterUrl = poster
                     this.backgroundPosterUrl = backdrop
@@ -189,7 +207,6 @@ class VidNextProProvider : MainAPI() {
         }
     }
 
-    // Custom Referer, User-Agent & HTTP Headers
     private val customHeaders = mapOf(
         "Referer" to "https://vidnext.pro/",
         "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
@@ -198,7 +215,6 @@ class VidNextProProvider : MainAPI() {
         "Accept-Language" to "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
     )
 
-    // Custom Cookies (thêm cf_clearance tại đây nếu cần)
     private val customCookies = mapOf(
         "cf_clearance" to ""
     )
@@ -215,7 +231,7 @@ class VidNextProProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val payload = runCatching { parseJson<VidNextData>(data) }.getOrNull()
+        val payload = VidNextData.fromJson(data)
         val id = payload?.tmdbId?.takeIf { it.isNotBlank() }
             ?: payload?.imdbId?.takeIf { it.isNotBlank() }
             ?: Regex("/(?:movie|tv)/([^/?#-]+)").find(data)?.groupValues?.getOrNull(1)
@@ -264,7 +280,6 @@ class VidNextProProvider : MainAPI() {
                 .distinct()
                 .toMutableList()
 
-            // Quét thêm iframe nhúng bên trong nếu VidNext trỏ sang player phụ
             if (discoveredStreams.isEmpty()) {
                 doc.select("iframe[src], iframe[data-src]").forEach { iframe ->
                     val frameSrc = iframe.attr("src").ifBlank { iframe.attr("data-src") }
@@ -306,7 +321,6 @@ class VidNextProProvider : MainAPI() {
                     }
                 }
             } else {
-                // WebView sniffer bắt link .m3u8 / .mp4 / .mpd sinh động từ JS
                 val resolver = WebViewResolver(
                     interceptUrl = Regex("\\.(m3u8|mp4|mpd|vtt|srt)", RegexOption.IGNORE_CASE),
                     additionalUrls = listOf(Regex("vidnext|stream|cdn|hls|sub", RegexOption.IGNORE_CASE)),
@@ -344,7 +358,6 @@ class VidNextProProvider : MainAPI() {
                 }
             }
 
-            // 1) Phụ đề Web <track> & link VTT/SRT
             doc.select("track[src], track[data-src]").forEach { track ->
                 val subUrl = track.attr("src").ifBlank { track.attr("data-src") }
                 val lang = track.attr("label").ifBlank { track.attr("srclang").ifBlank { "Web Sub" } }
@@ -357,7 +370,6 @@ class VidNextProProvider : MainAPI() {
                 subtitleCallback.invoke(SubtitleFile("Web Track #${idx + 1}", subUrl))
             }
 
-            // 2) Phụ đề OpenSubtitles & SubDL
             SubtitleApiBridge.fetchExternalSubtitles(
                 tmdbOrImdbId = idForSubs,
                 season = season,
@@ -437,6 +449,11 @@ class VidNextProProvider : MainAPI() {
         }
     }
 
+    companion object {
+        @Volatile
+        var appContext: Context? = null
+    }
+
     private fun copyErrorToClipboard(tag: String, error: Throwable, extra: String = "") {
         val report = buildString {
             appendLine("[CS4 VidNextPro] [$tag] ${error.message ?: "Unknown error"}")
@@ -444,7 +461,7 @@ class VidNextProProvider : MainAPI() {
             appendLine(error.stackTraceToString())
         }
         try {
-            val ctx = AcraApplication.context ?: return
+            val ctx = appContext ?: return
             val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             clipboard?.setPrimaryClip(ClipData.newPlainText("CS4_Error_Log", report))
         } catch (_: Throwable) {
