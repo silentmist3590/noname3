@@ -688,12 +688,17 @@ class VidNextProProvider : MainAPI() {
                 .distinct()
                 .toMutableList()
 
+            // 1) Soi JS bundle (kể cả template literal dấu `) để tìm API routes & các mã source=
             val bundlePath = Regex("src=\"(/assets/[^\"]+\\.js)\"").find(normalizedHtml)?.groupValues?.getOrNull(1)
+            val discoveredSourceIds = linkedSetOf("f3xr")
             if (bundlePath != null) {
                 val bundleUrl = fixUrl(bundlePath)
                 val cachedClues = cachedBundleClues[bundleUrl]
                 if (cachedClues != null) {
                     trace.appendLine("JS bundle clues (cached): $cachedClues")
+                    Regex("source=([a-z0-9_-]{2,20})", RegexOption.IGNORE_CASE).findAll(cachedClues).forEach {
+                        discoveredSourceIds.add(it.groupValues[1])
+                    }
                 } else {
                     runCatching {
                         app.get(
@@ -703,21 +708,74 @@ class VidNextProProvider : MainAPI() {
                             timeout = 5L
                         ).text
                     }.getOrNull()?.let { jsText ->
-                        val apiMatches = Regex("[\"'](/api/[^\"'\\s]{2,80}|https?://[^\"'\\s]*(?:api|embed|source|server|stream|cdn)[^\"'\\s]{0,80})[\"']", RegexOption.IGNORE_CASE)
+                        val apiMatches = Regex("[`\"']([^`\"'\\s]{0,60}(?:/api/stream|/api/|source=)[^`\"'\\s]{0,80})[`\"']", RegexOption.IGNORE_CASE)
                             .findAll(jsText)
                             .map { it.groupValues[1] }
-                            .filterNot {
-                                it.contains("w3.org", true) ||
-                                    it.contains("reactjs", true) ||
-                                    it.contains("cloudflare", true) ||
-                                    it.contains("palledanswer", true)
-                            }
                             .distinct()
-                            .take(15)
-                            .toList()
-                        val clueSummary = apiMatches.joinToString()
+                            .take(12)
+                            .toMutableList()
+                        Regex("f3xr|api/stream", RegexOption.IGNORE_CASE).findAll(jsText).take(3).forEach { m ->
+                            val start = maxOf(0, m.range.first - 60)
+                            val end = minOf(jsText.length, m.range.last + 140)
+                            val snippet = jsText.substring(start, end).replace("\n", " ")
+                            apiMatches += "CTX[$snippet]"
+                        }
+                        val clueSummary = apiMatches.joinToString(" | ")
+                        Regex("source=([a-z0-9_-]{2,20})", RegexOption.IGNORE_CASE).findAll(clueSummary).forEach {
+                            discoveredSourceIds.add(it.groupValues[1])
+                        }
                         cachedBundleClues[bundleUrl] = clueSummary
                         trace.appendLine("JS bundle clues (${apiMatches.size}): $clueSummary")
+                    }
+                }
+            }
+
+            // 2) Gọi trực tiếp VidNext Stream API (/api/stream/v1/movie/{id} & ?source=...)
+            val discoveredSubtitles = linkedSetOf<String>()
+            val apiBasePath = run {
+                val cleanEmbed = embedUrl.substringBefore("?")
+                when {
+                    cleanEmbed.contains("/tv/") -> {
+                        val tvPart = cleanEmbed.substringAfter("/tv/").trim('/')
+                        val normalizedTv = tvPart.replace("-", "/")
+                        "$mainUrl/api/stream/v1/tv/$normalizedTv"
+                    }
+                    cleanEmbed.contains("/movie/") -> {
+                        val movieId = cleanEmbed.substringAfter("/movie/").trim('/')
+                        "$mainUrl/api/stream/v1/movie/$movieId"
+                    }
+                    else -> ""
+                }
+            }
+            val apiHeaders = pageHeaders + mapOf(
+                "Referer" to embedUrl,
+                "Accept" to "application/json, text/plain, */*"
+            )
+            if (apiBasePath.isNotBlank()) {
+                val apiUrls = mutableListOf<String>()
+                apiUrls.add(apiBasePath)
+                discoveredSourceIds.forEach { srcId -> apiUrls.add("$apiBasePath?source=$srcId") }
+                apiUrls.distinct().forEach { apiUrl ->
+                    runCatching {
+                        val apiRes = app.get(
+                            url = apiUrl,
+                            headers = apiHeaders,
+                            cookies = activeCookies,
+                            timeout = 6L
+                        )
+                        val body = apiRes.text.replace("\\/", "/")
+                        val apiPath = apiUrl.removePrefix(mainUrl)
+                        val bodyHead = body.take(360).replace("\n", " ")
+                        trace.appendLine("API [$apiPath] -> HTTP ${apiRes.code}: $bodyHead")
+                        streamRegex.findAll(body).forEach { m ->
+                            if (!discoveredStreams.contains(m.value)) discoveredStreams += m.value
+                        }
+                        Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
+                            .findAll(body)
+                            .forEach { m -> discoveredSubtitles.add(m.value) }
+                    }.onFailure { err ->
+                        val apiPath = apiUrl.removePrefix(mainUrl)
+                        trace.appendLine("API [$apiPath] error: ${err.message}")
                     }
                 }
             }
@@ -800,123 +858,174 @@ class VidNextProProvider : MainAPI() {
 
             trace.appendLine("Discovered streams (${discoveredStreams.size}): ${discoveredStreams.joinToString()}")
 
+            val workingDirectCandidates = mutableListOf<Triple<String, String, Pair<String, Map<String, String>>>>()
+            val workingProxyCandidates = mutableListOf<Triple<String, String, String>>()
+            val failedCandidates = mutableListOf<Triple<String, String, Pair<String, Map<String, String>>>>()
+
             discoveredStreams.distinct().forEachIndexed { idx, streamUrl ->
                 val label = serverHints.getOrElse(idx) { "$name Server #${idx + 1}" }
-                val (workingReferer, workingHeaders, preflightCode) = resolveWorkingPlaybackHeaders(
-                    streamUrl = streamUrl,
-                    embedUrl = embedUrl,
-                    capturedIframes = capturedIframes,
-                    interceptedHeaders = interceptedHeaders,
-                    trace = trace
-                )
-                if (preflightCode in 200..299) {
-                    val cleanExtraHeaders = workingHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
-                    if (streamUrl.contains(".m3u8", ignoreCase = true)) {
-                        emittedCount += emitM3u8WithQualities(
-                            sourceLabel = label,
+                val res = resolveWorkingPlaybackHeaders(streamUrl, embedUrl, capturedIframes, interceptedHeaders, trace)
+                if (res.third in 200..299) {
+                    workingDirectCandidates += Triple(streamUrl, label, res.first to res.second)
+                } else {
+                    failedCandidates += Triple(streamUrl, label, res.first to res.second)
+                }
+            }
+
+            if (workingDirectCandidates.isEmpty()) {
+                val ctx = appContext
+                if (ctx != null) {
+                    val bridgeUrls = runCatching {
+                        WebViewStreamBridge.prepare(ctx, embedUrl, trace)
+                    }.getOrDefault(emptyList())
+
+                    val extraStreamsFromBridge = mutableListOf<String>()
+                    bridgeUrls.filter { it.startsWith("$mainUrl/api/", ignoreCase = true) }.distinct().forEach { apiUrl ->
+                        val apiProbe = WebViewStreamBridge.fetchAsync(apiUrl)
+                        val apiBody = if (apiProbe.bytes.isNotEmpty()) String(apiProbe.bytes, Charsets.UTF_8).replace("\\/", "/") else ""
+                        trace.appendLine("WebView API [${apiUrl.removePrefix(mainUrl)}] -> HTTP ${apiProbe.status}: ${apiBody.take(360).replace("\n", " ")}")
+                        if (apiBody.isNotBlank()) {
+                            streamRegex.findAll(apiBody).forEach { m ->
+                                if (!discoveredStreams.contains(m.value) && !extraStreamsFromBridge.contains(m.value)) {
+                                    extraStreamsFromBridge += m.value
+                                }
+                            }
+                            Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
+                                .findAll(apiBody)
+                                .forEach { m -> discoveredSubtitles.add(m.value) }
+                        }
+                    }
+
+                    bridgeUrls.filter {
+                        Regex("\\.(m3u8|mp4|mpd)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) &&
+                            !discoveredStreams.contains(it) &&
+                            !extraStreamsFromBridge.contains(it)
+                    }.forEach { extraUrl ->
+                        extraStreamsFromBridge += extraUrl
+                    }
+
+                    extraStreamsFromBridge.forEachIndexed { idx, extraUrl ->
+                        trace.appendLine("Extra stream from WebView/API: $extraUrl")
+                        val label = "$name Mirror #${idx + 1}"
+                        val res = resolveWorkingPlaybackHeaders(extraUrl, embedUrl, capturedIframes, interceptedHeaders, trace)
+                        if (res.third in 200..299) {
+                            workingDirectCandidates += Triple(extraUrl, label, res.first to res.second)
+                        } else {
+                            failedCandidates += Triple(extraUrl, label, res.first to res.second)
+                        }
+                    }
+
+                    if (workingDirectCandidates.isEmpty()) {
+                        val proxyCandidates = (extraStreamsFromBridge + discoveredStreams).distinct()
+                        for ((idx, candidateUrl) in proxyCandidates.withIndex()) {
+                            val wvProbe = WebViewStreamBridge.fetchAsync(candidateUrl)
+                            val wvErrPart = if (!wvProbe.error.isNullOrBlank()) ", err=${wvProbe.error}" else ""
+                            trace.appendLine(
+                                "WebView fetch(stream) -> HTTP ${wvProbe.status} (srv=${wvProbe.server}, ct=${wvProbe.contentType}, len=${wvProbe.bytes.size}$wvErrPart)"
+                            )
+                            if (wvProbe.status in 200..299 && wvProbe.bytes.isNotEmpty()) {
+                                val label = serverHints.getOrElse(idx) { "$name Server #${idx + 1}" }
+                                val bodyStr = String(wvProbe.bytes, Charsets.UTF_8)
+                                workingProxyCandidates += Triple(candidateUrl, label, bodyStr)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+
+            workingDirectCandidates.forEach { (streamUrl, label, refAndHdrs) ->
+                val (workingReferer, workingHeaders) = refAndHdrs
+                val cleanExtraHeaders = workingHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
+                if (streamUrl.contains(".m3u8", ignoreCase = true)) {
+                    emittedCount += emitM3u8WithQualities(
+                        sourceLabel = label,
+                        masterUrl = streamUrl,
+                        refererUrl = workingReferer,
+                        playbackHeaders = workingHeaders,
+                        cleanExtraHeaders = cleanExtraHeaders,
+                        callback = callback
+                    )
+                } else {
+                    callback.invoke(
+                        newExtractorLink(
+                            source = label,
+                            name = "$label [Direct]",
+                            url = streamUrl,
+                            type = if (streamUrl.contains(".mpd", true)) ExtractorLinkType.DASH else ExtractorLinkType.VIDEO
+                        ) {
+                            this.referer = workingReferer
+                            this.headers = cleanExtraHeaders
+                            this.quality = Qualities.Unknown.value
+                        }
+                    )
+                    emittedCount++
+                }
+            }
+
+            if (emittedCount == 0 && workingProxyCandidates.isNotEmpty()) {
+                workingProxyCandidates.forEach { (streamUrl, label, playlistText) ->
+                    val proxyBase = LocalHlsProxy.ensureStarted()
+                    val proxyMasterUrl = "$proxyBase/proxy?u=${URLEncoder.encode(streamUrl, "UTF-8")}"
+                    if (streamUrl.contains(".m3u8", ignoreCase = true) || playlistText.startsWith("#EXTM3U")) {
+                        emittedCount += emitM3u8FromText(
+                            sourceLabel = "$label [WV-Proxy]",
                             masterUrl = streamUrl,
-                            refererUrl = workingReferer,
-                            playbackHeaders = workingHeaders,
-                            cleanExtraHeaders = cleanExtraHeaders,
+                            proxyMasterUrl = proxyMasterUrl,
+                            proxyBase = proxyBase,
+                            playlistText = playlistText,
                             callback = callback
                         )
                     } else {
                         callback.invoke(
                             newExtractorLink(
-                                source = label,
-                                name = "$label [Direct]",
-                                url = streamUrl,
+                                source = "$label [WV-Proxy]",
+                                name = "$label [WV-Proxy Direct]",
+                                url = proxyMasterUrl,
                                 type = if (streamUrl.contains(".mpd", true)) ExtractorLinkType.DASH else ExtractorLinkType.VIDEO
                             ) {
-                                this.referer = workingReferer
-                                this.headers = cleanExtraHeaders
+                                this.referer = ""
                                 this.quality = Qualities.Unknown.value
                             }
                         )
                         emittedCount++
                     }
-                } else {
-                    val ctx = appContext
-                    var proxySucceeded = false
-                    if (ctx != null) {
-                        val bridgeUrls = runCatching {
-                            WebViewStreamBridge.prepare(ctx, embedUrl, trace)
-                        }.getOrDefault(emptyList())
-                        bridgeUrls.filter {
-                            Regex("\\.(m3u8|mp4|mpd)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) &&
-                                !discoveredStreams.contains(it)
-                        }.forEach { extraUrl ->
-                            trace.appendLine("Extra stream from WebView: $extraUrl")
-                        }
-
-                        val wvProbe = WebViewStreamBridge.fetchAsync(streamUrl)
-                        val wvErrPart = if (!wvProbe.error.isNullOrBlank()) ", err=${wvProbe.error}" else ""
-                        trace.appendLine(
-                            "WebView fetch(stream) -> HTTP ${wvProbe.status} (srv=${wvProbe.server}, ct=${wvProbe.contentType}, len=${wvProbe.bytes.size}$wvErrPart)"
-                        )
-                        if (wvProbe.status in 200..299 && wvProbe.bytes.isNotEmpty()) {
-                            val proxyBase = LocalHlsProxy.ensureStarted()
-                            val proxyMasterUrl = "$proxyBase/proxy?u=${URLEncoder.encode(streamUrl, "UTF-8")}"
-                            if (streamUrl.contains(".m3u8", ignoreCase = true) || wvProbe.contentType.contains("mpegurl", ignoreCase = true)) {
-                                val playlistText = String(wvProbe.bytes, Charsets.UTF_8)
-                                emittedCount += emitM3u8FromText(
-                                    sourceLabel = "$label [WV-Proxy]",
-                                    masterUrl = streamUrl,
-                                    proxyMasterUrl = proxyMasterUrl,
-                                    proxyBase = proxyBase,
-                                    playlistText = playlistText,
-                                    callback = callback
-                                )
-                            } else {
-                                callback.invoke(
-                                    newExtractorLink(
-                                        source = "$label [WV-Proxy]",
-                                        name = "$label [WV-Proxy Direct]",
-                                        url = proxyMasterUrl,
-                                        type = if (streamUrl.contains(".mpd", true)) ExtractorLinkType.DASH else ExtractorLinkType.VIDEO
-                                    ) {
-                                        this.referer = ""
-                                        this.quality = Qualities.Unknown.value
-                                    }
-                                )
-                                emittedCount++
-                            }
-                            proxySucceeded = true
-                        } else if (wvProbe.bytes.isNotEmpty()) {
-                            val bodySnippet = String(wvProbe.bytes, Charsets.UTF_8).take(200).replace("\n", " ")
-                            trace.appendLine("  WebView fetch body: $bodySnippet")
-                        }
-                    }
-
-                    if (!proxySucceeded) {
-                        hasHttpFailure = true
-                        val cleanExtraHeaders = workingHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
-                        if (streamUrl.contains(".m3u8", ignoreCase = true)) {
-                            emittedCount += emitM3u8WithQualities(
-                                sourceLabel = label,
-                                masterUrl = streamUrl,
-                                refererUrl = workingReferer,
-                                playbackHeaders = workingHeaders,
-                                cleanExtraHeaders = cleanExtraHeaders,
-                                callback = callback
-                            )
-                        } else {
-                            callback.invoke(
-                                newExtractorLink(
-                                    source = label,
-                                    name = "$label [Direct]",
-                                    url = streamUrl,
-                                    type = if (streamUrl.contains(".mpd", true)) ExtractorLinkType.DASH else ExtractorLinkType.VIDEO
-                                ) {
-                                    this.referer = workingReferer
-                                    this.headers = cleanExtraHeaders
-                                    this.quality = Qualities.Unknown.value
-                                }
-                            )
-                            emittedCount++
-                        }
-                    }
                 }
+            }
+
+            if (emittedCount == 0 && failedCandidates.isNotEmpty()) {
+                hasHttpFailure = true
+                val (streamUrl, label, refAndHdrs) = failedCandidates.first()
+                val (workingReferer, workingHeaders) = refAndHdrs
+                val cleanExtraHeaders = workingHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
+                if (streamUrl.contains(".m3u8", ignoreCase = true)) {
+                    emittedCount += emitM3u8WithQualities(
+                        sourceLabel = label,
+                        masterUrl = streamUrl,
+                        refererUrl = workingReferer,
+                        playbackHeaders = workingHeaders,
+                        cleanExtraHeaders = cleanExtraHeaders,
+                        callback = callback
+                    )
+                } else {
+                    callback.invoke(
+                        newExtractorLink(
+                            source = label,
+                            name = "$label [Direct]",
+                            url = streamUrl,
+                            type = if (streamUrl.contains(".mpd", true)) ExtractorLinkType.DASH else ExtractorLinkType.VIDEO
+                        ) {
+                            this.referer = workingReferer
+                            this.headers = cleanExtraHeaders
+                            this.quality = Qualities.Unknown.value
+                        }
+                    )
+                    emittedCount++
+                }
+            }
+
+            discoveredSubtitles.forEachIndexed { idx, subUrl ->
+                subtitleCallback.invoke(SubtitleFile("VidNext Sub #${idx + 1}", subUrl))
             }
 
             doc.select("track[src], track[data-src]").forEach { track ->
