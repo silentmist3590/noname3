@@ -20,12 +20,6 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
@@ -36,8 +30,13 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 
 private data class WebFetchResult(
     val status: Int,
@@ -49,18 +48,19 @@ private data class WebFetchResult(
 )
 
 private object WebViewStreamBridge {
+    private class PendingFetch(
+        val latch: CountDownLatch = CountDownLatch(1),
+        val ref: AtomicReference<WebFetchResult?> = AtomicReference(null)
+    )
+
     private val reqCounter = AtomicLong(1L)
-    private val pending = ConcurrentHashMap<Long, CompletableDeferred<WebFetchResult>>()
+    private val pending = ConcurrentHashMap<Long, PendingFetch>()
     private val capturedUrls = Collections.synchronizedList(mutableListOf<String>())
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val workerPool = Executors.newCachedThreadPool()
 
     @Volatile
     private var activeWebView: WebView? = null
-
-    @Volatile
-    private var currentBaseUrl: String = ""
-
-    @Volatile
-    private var pageReady: Boolean = false
 
     val lastButtons = mutableListOf<String>()
 
@@ -70,146 +70,163 @@ private object WebViewStreamBridge {
             val rawBytes = runCatching {
                 if (b64.isNullOrEmpty()) ByteArray(0) else Base64.decode(b64, Base64.DEFAULT)
             }.getOrDefault(ByteArray(0))
-            pending.remove(id)?.complete(
-                WebFetchResult(
-                    status = status,
-                    contentType = ct.orEmpty(),
-                    contentRange = range.orEmpty(),
-                    server = srv.orEmpty(),
-                    bytes = rawBytes
+            pending.remove(id)?.let { pf ->
+                pf.ref.set(
+                    WebFetchResult(
+                        status = status,
+                        contentType = ct.orEmpty(),
+                        contentRange = range.orEmpty(),
+                        server = srv.orEmpty(),
+                        bytes = rawBytes
+                    )
                 )
-            )
+                pf.latch.countDown()
+            }
         }
 
         @JavascriptInterface
         fun onErr(id: Long, err: String?) {
-            pending.remove(id)?.complete(
-                WebFetchResult(
-                    status = -1,
-                    contentType = "",
-                    contentRange = "",
-                    server = "",
-                    bytes = ByteArray(0),
-                    error = err ?: "JS fetch failed"
+            pending.remove(id)?.let { pf ->
+                pf.ref.set(
+                    WebFetchResult(
+                        status = -1,
+                        contentType = "",
+                        contentRange = "",
+                        server = "",
+                        bytes = ByteArray(0),
+                        error = err ?: "JS fetch failed"
+                    )
                 )
-            )
+                pf.latch.countDown()
+            }
         }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun prepare(context: Context, embedUrl: String, trace: StringBuilder): List<String> {
-        capturedUrls.clear()
-        lastButtons.clear()
-        pageReady = false
-        currentBaseUrl = embedUrl
+    suspend fun prepare(context: Context, embedUrl: String, trace: StringBuilder): List<String> =
+        suspendCoroutine { cont ->
+            workerPool.execute {
+                runCatching {
+                    capturedUrls.clear()
+                    lastButtons.clear()
+                    val pageLatch = CountDownLatch(1)
 
-        withContext(Dispatchers.Main) {
-            runCatching {
-                activeWebView?.stopLoading()
-                activeWebView?.destroy()
-            }
-            val wv = WebView(context.applicationContext)
-            wv.settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                mediaPlaybackRequiresUserGesture = false
-            }
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
-            wv.addJavascriptInterface(JsBridge(), "CS4WVBridge")
-            wv.webViewClient = object : WebViewClient() {
-                override fun shouldInterceptRequest(
-                    view: WebView?,
-                    request: WebResourceRequest?
-                ): WebResourceResponse? {
-                    val u = request?.url?.toString().orEmpty()
-                    if (u.contains("palledanswer", true) ||
-                        u.contains("doubleclick", true) ||
-                        u.contains("googlesyndication", true) ||
-                        u.contains("cloudflareinsights", true)
-                    ) {
-                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-                    }
-                    if (u.startsWith("http") &&
-                        (u.contains("/api", true) ||
-                            u.contains(".m3u8", true) ||
-                            u.contains(".vtt", true) ||
-                            u.contains(".srt", true) ||
-                            u.contains("stream", true) ||
-                            u.contains("source", true))
-                    ) {
-                        if (!capturedUrls.contains(u)) capturedUrls.add(u)
-                    }
-                    if (Regex("\\.(ts|m4s|mp4|aac)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
-                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-                    }
-                    return null
-                }
+                    mainHandler.post {
+                        runCatching {
+                            activeWebView?.stopLoading()
+                            activeWebView?.destroy()
+                        }
+                        val wv = WebView(context.applicationContext)
+                        wv.settings.apply {
+                            javaScriptEnabled = true
+                            domStorageEnabled = true
+                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                            mediaPlaybackRequiresUserGesture = false
+                        }
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+                        wv.addJavascriptInterface(JsBridge(), "CS4WVBridge")
+                        wv.webViewClient = object : WebViewClient() {
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val u = request?.url?.toString().orEmpty()
+                                if (u.contains("palledanswer", true) ||
+                                    u.contains("doubleclick", true) ||
+                                    u.contains("googlesyndication", true) ||
+                                    u.contains("cloudflareinsights", true)
+                                ) {
+                                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                }
+                                if (u.startsWith("http") &&
+                                    (u.contains("/api", true) ||
+                                        u.contains(".m3u8", true) ||
+                                        u.contains(".vtt", true) ||
+                                        u.contains(".srt", true) ||
+                                        u.contains("stream", true) ||
+                                        u.contains("source", true))
+                                ) {
+                                    if (!capturedUrls.contains(u)) capturedUrls.add(u)
+                                }
+                                if (Regex("\\.(ts|m4s|mp4|aac)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
+                                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                }
+                                return null
+                            }
 
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    pageReady = true
-                }
-            }
-            activeWebView = wv
-            wv.loadUrl(embedUrl)
-        }
-
-        val deadline = System.currentTimeMillis() + 6_500L
-        while (!pageReady && System.currentTimeMillis() < deadline) {
-            delay(150L)
-        }
-        delay(1_800L)
-
-        val infoDeferred = CompletableDeferred<String>()
-        withContext(Dispatchers.Main) {
-            val wv = activeWebView
-            if (wv == null) {
-                infoDeferred.complete("")
-            } else {
-                val js = "(function(){try{document.querySelectorAll('video').forEach(function(v){v.pause();});var btns=Array.from(document.querySelectorAll('button,[role=button],select option')).map(function(b){return (b.innerText||b.textContent||'').trim();}).filter(function(s){return s.length>0&&s.length<40;});var res=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return e.name;}):[];return JSON.stringify({btns:btns.slice(0,12),res:res.slice(0,20)});}catch(e){return '';}})();"
-                wv.evaluateJavascript(js) { raw ->
-                    infoDeferred.complete(raw.orEmpty())
-                }
-            }
-        }
-        val rawInfo = withTimeoutOrNull(2_000L) { infoDeferred.await() }.orEmpty()
-        if (rawInfo.isNotBlank() && rawInfo != "null" && rawInfo != "\"\"") {
-            runCatching {
-                val unquoted = if (rawInfo.startsWith("\"")) JSONObject("{\"v\":$rawInfo}").getString("v") else rawInfo
-                val obj = JSONObject(unquoted)
-                val btns = obj.optJSONArray("btns")
-                if (btns != null) {
-                    for (i in 0 until btns.length()) {
-                        val b = btns.optString(i)
-                        if (b.isNotBlank()) lastButtons.add(b)
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                pageLatch.countDown()
+                            }
+                        }
+                        activeWebView = wv
+                        wv.loadUrl(embedUrl)
                     }
-                }
-                val resArr = obj.optJSONArray("res")
-                if (resArr != null) {
-                    for (i in 0 until resArr.length()) {
-                        val r = resArr.optString(i)
-                        if (r.startsWith("http") && !r.contains("palledanswer") && !r.contains("cloudflareinsights")) {
-                            if (!capturedUrls.contains(r)) capturedUrls.add(r)
+
+                    pageLatch.await(6_500L, TimeUnit.MILLISECONDS)
+                    Thread.sleep(1_800L)
+
+                    val infoLatch = CountDownLatch(1)
+                    val infoRef = AtomicReference("")
+                    mainHandler.post {
+                        val wv = activeWebView
+                        if (wv == null) {
+                            infoLatch.countDown()
+                        } else {
+                            val js = "(function(){try{document.querySelectorAll('video').forEach(function(v){v.pause();});var btns=Array.from(document.querySelectorAll('button,[role=button],select option')).map(function(b){return (b.innerText||b.textContent||'').trim();}).filter(function(s){return s.length>0&&s.length<40;});var res=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return e.name;}):[];return JSON.stringify({btns:btns.slice(0,12),res:res.slice(0,20)});}catch(e){return '';}})();"
+                            wv.evaluateJavascript(js) { raw ->
+                                infoRef.set(raw.orEmpty())
+                                infoLatch.countDown()
+                            }
                         }
                     }
+                    infoLatch.await(2_000L, TimeUnit.MILLISECONDS)
+                    val rawInfo = infoRef.get().orEmpty()
+                    if (rawInfo.isNotBlank() && rawInfo != "null" && rawInfo != "\"\"") {
+                        runCatching {
+                            val unquoted = if (rawInfo.startsWith("\"")) JSONObject("{\"v\":$rawInfo}").getString("v") else rawInfo
+                            val obj = JSONObject(unquoted)
+                            val btns = obj.optJSONArray("btns")
+                            if (btns != null) {
+                                for (i in 0 until btns.length()) {
+                                    val b = btns.optString(i)
+                                    if (b.isNotBlank()) lastButtons.add(b)
+                                }
+                            }
+                            val resArr = obj.optJSONArray("res")
+                            if (resArr != null) {
+                                for (i in 0 until resArr.length()) {
+                                    val r = resArr.optString(i)
+                                    if (r.startsWith("http") && !r.contains("palledanswer") && !r.contains("cloudflareinsights")) {
+                                        if (!capturedUrls.contains(r)) capturedUrls.add(r)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (lastButtons.isNotEmpty()) {
+                        trace.appendLine("WebView DOM buttons: ${lastButtons.joinToString()}")
+                    }
+                    if (capturedUrls.isNotEmpty()) {
+                        trace.appendLine("WebView network URLs (${capturedUrls.size}): ${capturedUrls.take(10).joinToString()}")
+                    }
                 }
+                cont.resume(capturedUrls.toList())
             }
         }
-        if (lastButtons.isNotEmpty()) {
-            trace.appendLine("WebView DOM buttons: ${lastButtons.joinToString()}")
-        }
-        if (capturedUrls.isNotEmpty()) {
-            trace.appendLine("WebView network URLs (${capturedUrls.size}): ${capturedUrls.take(10).joinToString()}")
-        }
-        return capturedUrls.toList()
-    }
 
-    suspend fun fetchAsync(url: String, rangeHeader: String? = null): WebFetchResult {
+    suspend fun fetchAsync(url: String, rangeHeader: String? = null): WebFetchResult =
+        suspendCoroutine { cont ->
+            workerPool.execute {
+                cont.resume(fetchSync(url, rangeHeader))
+            }
+        }
+
+    fun fetchSync(url: String, rangeHeader: String? = null): WebFetchResult {
         val wv = activeWebView ?: return WebFetchResult(-1, "", "", "", ByteArray(0), "No active WebView")
         val id = reqCounter.getAndIncrement()
-        val deferred = CompletableDeferred<WebFetchResult>()
-        pending[id] = deferred
+        val pf = PendingFetch()
+        pending[id] = pf
 
         val quotedUrl = JSONObject.quote(url)
         val rangeLine = if (!rangeHeader.isNullOrBlank()) {
@@ -224,18 +241,21 @@ private object WebViewStreamBridge {
             "window.CS4WVBridge.onOk(rid,r.status,ct,cr,srv,btoa(parts.join('')));});})" +
             ".catch(function(e){window.CS4WVBridge.onErr(rid,String(e));});})();"
 
-        withContext(Dispatchers.Main) {
-            wv.evaluateJavascript(js, null)
-        }
-        return withTimeoutOrNull(18_000L) { deferred.await() }
-            ?: run {
-                pending.remove(id)
-                WebFetchResult(-1, "", "", "", ByteArray(0), "WebView fetch timeout")
+        mainHandler.post {
+            runCatching { wv.evaluateJavascript(js, null) }.onFailure { err ->
+                pending.remove(id)?.let {
+                    it.ref.set(WebFetchResult(-1, "", "", "", ByteArray(0), err.message ?: "evaluateJavascript failed"))
+                    it.latch.countDown()
+                }
             }
+        }
+        val completed = pf.latch.await(18_000L, TimeUnit.MILLISECONDS)
+        if (!completed) {
+            pending.remove(id)
+            return WebFetchResult(-1, "", "", "", ByteArray(0), "WebView fetch timeout")
+        }
+        return pf.ref.get() ?: WebFetchResult(-1, "", "", "", ByteArray(0), "Empty WebView result")
     }
-
-    fun fetchSync(url: String, rangeHeader: String? = null): WebFetchResult =
-        runBlocking { fetchAsync(url, rangeHeader) }
 }
 
 private object LocalHlsProxy {
@@ -676,9 +696,12 @@ class VidNextProProvider : MainAPI() {
                     trace.appendLine("JS bundle clues (cached): $cachedClues")
                 } else {
                     runCatching {
-                        withTimeoutOrNull(5_000L) {
-                            app.get(bundleUrl, headers = pageHeaders, cookies = activeCookies).text
-                        }
+                        app.get(
+                            url = bundleUrl,
+                            headers = pageHeaders,
+                            cookies = activeCookies,
+                            timeout = 5L
+                        ).text
                     }.getOrNull()?.let { jsText ->
                         val apiMatches = Regex("[\"'](/api/[^\"'\\s]{2,80}|https?://[^\"'\\s]*(?:api|embed|source|server|stream|cdn)[^\"'\\s]{0,80})[\"']", RegexOption.IGNORE_CASE)
                             .findAll(jsText)
@@ -699,7 +722,7 @@ class VidNextProProvider : MainAPI() {
                 }
             }
 
-            if (discoveredStreams.isEmpty() && true) {
+            if (discoveredStreams.isEmpty()) {
                 val iframes = doc.select("iframe[src], iframe[data-src]")
                 trace.appendLine("Nested iframes found: ${iframes.size}")
                 iframes.forEach { iframe ->
@@ -1000,20 +1023,18 @@ class VidNextProProvider : MainAPI() {
         val isMp4 = streamUrl.contains(".mp4", ignoreCase = true)
         var lastCode = -1
         for ((ref, hdrs) in candidates.distinctBy { it.first + "|" + it.second["Origin"].orEmpty() + "|" + it.second.containsKey("Sec-Fetch-Site") }) {
-            val reqHdrs = buildMap {
-                putAll(hdrs)
-                if (isMp4) put("Range", "bytes=0-511")
-                if (wvCookie.isNotBlank()) put("Cookie", wvCookie)
-            }
+            val reqHdrs = linkedMapOf<String, String>()
+            reqHdrs.putAll(hdrs)
+            if (isMp4) reqHdrs["Range"] = "bytes=0-511"
+            if (wvCookie.isNotBlank()) reqHdrs["Cookie"] = wvCookie
             var errMsg = ""
             val res = try {
-                withTimeoutOrNull(4_500L) {
-                    app.get(
-                        url = streamUrl,
-                        headers = reqHdrs,
-                        cookies = activeCookies
-                    )
-                }
+                app.get(
+                    url = streamUrl,
+                    headers = reqHdrs,
+                    cookies = activeCookies,
+                    timeout = 5L
+                )
             } catch (t: Throwable) {
                 errMsg = "${t.javaClass.simpleName}: ${t.message}"
                 null
