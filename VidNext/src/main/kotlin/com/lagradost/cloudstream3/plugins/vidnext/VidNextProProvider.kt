@@ -136,6 +136,7 @@ private object WebViewStreamBridge {
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 val u = request?.url?.toString().orEmpty()
+                                val cleanU = u.substringBefore('?').substringBefore('#').lowercase()
                                 if (u.contains("palledanswer", true) ||
                                     u.contains("doubleclick", true) ||
                                     u.contains("googlesyndication", true) ||
@@ -143,14 +144,18 @@ private object WebViewStreamBridge {
                                 ) {
                                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                 }
-                                if (u.startsWith("http") &&
-                                    (u.contains("/api", true) ||
-                                        u.contains(".m3u8", true) ||
-                                        u.contains(".vtt", true) ||
-                                        u.contains(".srt", true) ||
-                                        u.contains("stream", true) ||
-                                        u.contains("source", true))
-                                ) {
+                                val isSub = cleanU.endsWith(".vtt") || cleanU.endsWith(".srt") ||
+                                    cleanU.endsWith(".ass") || cleanU.endsWith(".ssa") ||
+                                    u.contains("/vtt/", true) || u.contains("/subtitle/", true) || u.contains("/msubt/", true)
+                                val isMediaOrApi = !isSub && u.startsWith("http") &&
+                                    (u.contains("/api/", true) ||
+                                        Regex("\\.(m3u8|mp4|mpd|mkv|webm)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(u) ||
+                                        u.contains("tropascdn", true) ||
+                                        u.contains("hakunaymatata", true) ||
+                                        u.contains("workers.dev", true) ||
+                                        u.contains("playlist", true) ||
+                                        u.contains("manifest", true))
+                                if (isMediaOrApi) {
                                     if (!capturedUrls.contains(u)) capturedUrls.add(u)
                                     if (u.contains("/api/", true)) {
                                         request?.requestHeaders?.forEach { (k, v) ->
@@ -164,7 +169,7 @@ private object WebViewStreamBridge {
                                         }
                                     }
                                 }
-                                if (Regex("\\.(ts|m4s|mp4|aac)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
+                                if (Regex("\\.(ts|m4s|aac)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
                                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                 }
                                 return null
@@ -179,44 +184,76 @@ private object WebViewStreamBridge {
                     }
 
                     pageLatch.await(6_500L, TimeUnit.MILLISECONDS)
-                    Thread.sleep(1_800L)
 
-                    val infoLatch = CountDownLatch(1)
-                    val infoRef = AtomicReference("")
-                    mainHandler.post {
-                        val wv = activeWebView
-                        if (wv == null) {
-                            infoLatch.countDown()
-                        } else {
-                            val js = "(function(){try{document.querySelectorAll('video').forEach(function(v){v.pause();});var btns=Array.from(document.querySelectorAll('button,[role=button],select option')).map(function(b){return (b.innerText||b.textContent||'').trim();}).filter(function(s){return s.length>0&&s.length<40;});var res=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return e.name;}):[];return JSON.stringify({btns:btns.slice(0,12),res:res.slice(0,20)});}catch(e){return '';}})();"
-                            wv.evaluateJavascript(js) { raw ->
-                                infoRef.set(raw.orEmpty())
+                    var infoObj: JSONObject? = null
+                    for (attempt in 0 until 8) {
+                        Thread.sleep(600L)
+                        val infoLatch = CountDownLatch(1)
+                        val infoRef = AtomicReference("")
+                        val shouldClickPlay = attempt == 1
+                        mainHandler.post {
+                            val wv = activeWebView
+                            if (wv == null) {
                                 infoLatch.countDown()
-                            }
-                        }
-                    }
-                    infoLatch.await(2_000L, TimeUnit.MILLISECONDS)
-                    val rawInfo = infoRef.get().orEmpty()
-                    if (rawInfo.isNotBlank() && rawInfo != "null" && rawInfo != "\"\"") {
-                        runCatching {
-                            val unquoted = if (rawInfo.startsWith("\"")) JSONObject("{\"v\":$rawInfo}").getString("v") else rawInfo
-                            val obj = JSONObject(unquoted)
-                            val btns = obj.optJSONArray("btns")
-                            if (btns != null) {
-                                for (i in 0 until btns.length()) {
-                                    val b = btns.optString(i)
-                                    if (b.isNotBlank()) lastButtons.add(b)
+                            } else {
+                                val clickPart = if (shouldClickPlay) {
+                                    "var pb=document.querySelector('video,.play,[class*=play],button');if(pb)pb.click();"
+                                } else ""
+                                val js = "(function(){try{$clickPart" +
+                                    "var vids=Array.from(document.querySelectorAll('video,source')).map(function(v){return v.currentSrc||v.src||'';}).filter(Boolean);" +
+                                    "var btns=Array.from(document.querySelectorAll('button,[role=button],select option')).map(function(b){return (b.innerText||b.textContent||'').trim();}).filter(function(s){return s.length>0&&s.length<40;});" +
+                                    "var res=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return e.name;}):[];" +
+                                    "return JSON.stringify({vids:vids,btns:btns.slice(0,12),res:res.slice(0,30)});}catch(e){return '';}})();"
+                                wv.evaluateJavascript(js) { raw ->
+                                    infoRef.set(raw.orEmpty())
+                                    infoLatch.countDown()
                                 }
                             }
-                            val resArr = obj.optJSONArray("res")
-                            if (resArr != null) {
-                                for (i in 0 until resArr.length()) {
-                                    val r = resArr.optString(i)
-                                    if (r.startsWith("http") && !r.contains("palledanswer") && !r.contains("cloudflareinsights")) {
-                                        if (!capturedUrls.contains(r)) capturedUrls.add(r)
+                        }
+                        infoLatch.await(1_800L, TimeUnit.MILLISECONDS)
+                        val rawInfo = infoRef.get().orEmpty()
+                        if (rawInfo.isNotBlank() && rawInfo != "null" && rawInfo != "\"\"") {
+                            runCatching {
+                                val unquoted = if (rawInfo.startsWith("\"")) JSONObject("{\"v\":$rawInfo}").getString("v") else rawInfo
+                                val parsed = JSONObject(unquoted)
+                                infoObj = parsed
+                                val vidsArr = parsed.optJSONArray("vids")
+                                if (vidsArr != null) {
+                                    for (i in 0 until vidsArr.length()) {
+                                        val v = vidsArr.optString(i)
+                                        if (v.startsWith("http") && !capturedUrls.contains(v)) capturedUrls.add(v)
+                                    }
+                                }
+                                val resArr = parsed.optJSONArray("res")
+                                if (resArr != null) {
+                                    for (i in 0 until resArr.length()) {
+                                        val r = resArr.optString(i)
+                                        if (r.startsWith("http") && !r.contains("palledanswer") && !r.contains("cloudflareinsights")) {
+                                            if (!capturedUrls.contains(r)) capturedUrls.add(r)
+                                        }
                                     }
                                 }
                             }
+                        }
+                        val hasNonBlockedVideo = capturedUrls.any { u ->
+                            val cu = u.substringBefore('?').lowercase()
+                            !u.contains("tropascdn", true) &&
+                                !cu.endsWith(".vtt") && !cu.endsWith(".srt") &&
+                                (cu.endsWith(".m3u8") || cu.endsWith(".mp4") || cu.endsWith(".mpd") || u.contains("hakunaymatata", true))
+                        }
+                        if (hasNonBlockedVideo) break
+                    }
+
+                    mainHandler.post {
+                        runCatching {
+                            activeWebView?.evaluateJavascript("document.querySelectorAll('video').forEach(function(v){v.pause();});", null)
+                        }
+                    }
+
+                    infoObj?.optJSONArray("btns")?.let { btns ->
+                        for (i in 0 until btns.length()) {
+                            val b = btns.optString(i)
+                            if (b.isNotBlank() && !lastButtons.contains(b)) lastButtons.add(b)
                         }
                     }
                     if (lastButtons.isNotEmpty()) {
@@ -226,7 +263,7 @@ private object WebViewStreamBridge {
                         trace.appendLine("WebView captured API headers: $capturedApiHeaders")
                     }
                     if (capturedUrls.isNotEmpty()) {
-                        trace.appendLine("WebView network URLs (${capturedUrls.size}): ${capturedUrls.take(10).joinToString()}")
+                        trace.appendLine("WebView network URLs (${capturedUrls.size}): ${capturedUrls.take(15).joinToString()}")
                     }
                 }
                 cont.resume(capturedUrls.toList())
@@ -341,19 +378,51 @@ private object LocalHlsProxy {
                 return
             }
             val targetUrl = URLDecoder.decode(encodedTarget, "UTF-8")
-            val result = WebViewStreamBridge.fetchSync(targetUrl, rangeHeader)
-            if (result.status !in 200..299) {
-                val errBody = (result.error ?: "Proxy HTTP ${result.status}").toByteArray(Charsets.UTF_8)
-                writeHttp(sock, if (result.status in 400..599) result.status else 502, "text/plain", "", errBody, method)
+            var status = -1
+            var ct = ""
+            var cr = ""
+            var bytes = ByteArray(0)
+            var errMsg: String? = null
+
+            runCatching {
+                val reqBuilder = okhttp3.Request.Builder()
+                    .url(targetUrl)
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+                    .header("Referer", "https://vidnext.pro/")
+                    .header("Origin", "https://vidnext.pro")
+                if (!rangeHeader.isNullOrBlank()) {
+                    reqBuilder.header("Range", rangeHeader)
+                }
+                app.baseClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    status = resp.code
+                    ct = resp.header("Content-Type").orEmpty()
+                    cr = resp.header("Content-Range").orEmpty()
+                    bytes = resp.body?.bytes() ?: ByteArray(0)
+                }
+            }
+
+            if (status !in 200..299 || bytes.isEmpty()) {
+                val result = WebViewStreamBridge.fetchSync(targetUrl, rangeHeader)
+                status = result.status
+                ct = result.contentType
+                cr = result.contentRange
+                bytes = result.bytes
+                errMsg = result.error
+            }
+
+            if (status !in 200..299 || bytes.isEmpty()) {
+                val errBody = (errMsg ?: "Proxy HTTP $status").toByteArray(Charsets.UTF_8)
+                writeHttp(sock, if (status in 400..599) status else 502, "text/plain", "", errBody, method)
                 return
             }
 
+            val headAscii = String(bytes, 0, minOf(bytes.size, 32), Charsets.ISO_8859_1)
             val isM3u8 = targetUrl.contains(".m3u8", ignoreCase = true) ||
-                result.contentType.contains("mpegurl", ignoreCase = true) ||
-                (result.bytes.size >= 7 && String(result.bytes, 0, 7, Charsets.UTF_8) == "#EXTM3U")
+                ct.contains("mpegurl", ignoreCase = true) ||
+                headAscii.trimStart().startsWith("#EXTM3U")
 
             if (isM3u8) {
-                val rewritten = rewriteM3u8(String(result.bytes, Charsets.UTF_8), targetUrl, proxyBase)
+                val rewritten = rewriteM3u8(String(bytes, Charsets.UTF_8), targetUrl, proxyBase)
                 writeHttp(
                     sock = sock,
                     status = 200,
@@ -363,12 +432,33 @@ private object LocalHlsProxy {
                     method = method
                 )
             } else {
+                var outBytes = bytes
+                var finalCt = ct.ifBlank { "application/octet-stream" }
+                val isFmp4 = headAscii.contains("ftyp") || headAscii.contains("styp") ||
+                    headAscii.contains("moof") || headAscii.contains("sidx") || headAscii.contains("emsg")
+                if (isFmp4) {
+                    finalCt = "video/mp4"
+                } else if (headAscii.startsWith("WEBVTT")) {
+                    finalCt = "text/vtt"
+                } else {
+                    val maxScan = minOf(bytes.size - 377, 4096)
+                    for (i in 0..maxScan) {
+                        if (bytes[i] == 0x47.toByte() &&
+                            bytes[i + 188] == 0x47.toByte() &&
+                            bytes[i + 376] == 0x47.toByte()
+                        ) {
+                            if (i > 0) outBytes = bytes.copyOfRange(i, bytes.size)
+                            finalCt = "video/mp2t"
+                            break
+                        }
+                    }
+                }
                 writeHttp(
                     sock = sock,
-                    status = result.status,
-                    contentType = result.contentType.ifBlank { "application/octet-stream" },
-                    contentRange = result.contentRange,
-                    body = result.bytes,
+                    status = status,
+                    contentType = finalCt,
+                    contentRange = cr,
+                    body = outBytes,
                     method = method
                 )
             }
@@ -712,23 +802,32 @@ class VidNextProProvider : MainAPI() {
             }
             val doc = response.document
 
+            fun isSubtitleUrl(url: String): Boolean {
+                val clean = url.substringBefore('?').substringBefore('#').lowercase()
+                return clean.endsWith(".vtt") || clean.endsWith(".srt") ||
+                    clean.endsWith(".ass") || clean.endsWith(".ssa") ||
+                    clean.endsWith(".sub") || clean.endsWith(".ttml") ||
+                    clean.contains("/vtt/") || clean.contains("/subtitle/") || clean.contains("/msubt/")
+            }
+
             val streamRegex = Regex(
                 "https?://[^\\s\"'<>\\\\]+?\\.(?:m3u8|mp4|mpd)(?:\\?[^\\s\"'<>\\\\]*)?",
                 RegexOption.IGNORE_CASE
             )
             val discoveredStreams = streamRegex.findAll(normalizedHtml)
                 .map { it.value }
+                .filter { !isSubtitleUrl(it) }
                 .distinct()
                 .toMutableList()
 
-            // 1) Soi JS bundle để lấy x-player-key, API routes & các mã source= (như f3xr)
             val bundlePath = Regex("src=\"(/assets/[^\"]+\\.js)\"").find(normalizedHtml)?.groupValues?.getOrNull(1)
             val discoveredSourceIds = linkedSetOf("f3xr")
             var playerKey: String? = null
             if (bundlePath != null) {
                 val bundleUrl = fixUrl(bundlePath)
-                val cachedClues = cachedBundleClues[bundleUrl]
-                val cachedKey = cachedBundleKeys[bundleUrl]
+                val cacheKey = "$bundleUrl#v2"
+                val cachedClues = cachedBundleClues[cacheKey]
+                val cachedKey = cachedBundleKeys[cacheKey]
                 if (cachedClues != null && !cachedKey.isNullOrBlank()) {
                     playerKey = cachedKey
                     trace.appendLine("JS playerKey (cached): ${cachedKey.take(12)}... (len=${cachedKey.length})")
@@ -760,24 +859,24 @@ class VidNextProProvider : MainAPI() {
                             .find(jsText)?.groupValues?.getOrNull(1)
                         playerKey = directKey ?: varValue ?: hex64Fallback
                         if (!playerKey.isNullOrBlank()) {
-                            cachedBundleKeys[bundleUrl] = playerKey!!
+                            cachedBundleKeys[cacheKey] = playerKey!!
                             trace.appendLine("JS playerKey (${varName ?: "hex"}): ${playerKey!!.take(12)}... (len=${playerKey!!.length})")
                         } else {
                             trace.appendLine("JS playerKey NOT found (var=$varName)")
                         }
 
-                        val apiMatches = Regex("[`\"']([^`\"'\\s]{0,60}(?:/api/stream|/api/|source=)[^`\"'\\s]{0,80})[`\"']", RegexOption.IGNORE_CASE)
+                        val apiMatches = Regex("[`\"']([^`\"'\\s]{0,60}(?:/api/stream|source=|decrypt|atob)[^`\"'\\s]{0,80})[`\"']", RegexOption.IGNORE_CASE)
                             .findAll(jsText)
                             .map { it.groupValues[1] }
                             .distinct()
-                            .take(12)
+                            .take(10)
                             .toMutableList()
-                        Regex("x-player-key|f3xr|/api/stream/\\$\\{|/api/stream/v1/(?:movie|tv)", RegexOption.IGNORE_CASE)
+                        Regex("x-player-key|f3xr|/api/stream/v1/(?:movie|tv)|\\.sources\\b|\\.link\\b|fromCharCode|crypto\\.subtle", RegexOption.IGNORE_CASE)
                             .findAll(jsText)
-                            .take(5)
+                            .take(8)
                             .forEach { m ->
                                 val start = maxOf(0, m.range.first - 80)
-                                val end = minOf(jsText.length, m.range.last + 180)
+                                val end = minOf(jsText.length, m.range.last + 220)
                                 val snippet = jsText.substring(start, end).replace("\n", " ")
                                 apiMatches += "CTX[$snippet]"
                             }
@@ -788,14 +887,13 @@ class VidNextProProvider : MainAPI() {
                                 discoveredSourceIds.add(sId)
                             }
                         }
-                        cachedBundleClues[bundleUrl] = clueSummary
+                        cachedBundleClues[cacheKey] = clueSummary
                         trace.appendLine("JS bundle clues (${apiMatches.size}): $clueSummary")
                     }
                 }
             }
 
-            // 2) Gọi trực tiếp VidNext Stream API (/api/stream/v1/movie/{id} & ?source=...) kèm x-player-key
-            val discoveredSubtitles = linkedSetOf<String>()
+            val discoveredSubtitles = linkedMapOf<String, String>()
             val apiBasePath = run {
                 val cleanEmbed = embedUrl.substringBefore("?")
                 when {
@@ -820,12 +918,57 @@ class VidNextProProvider : MainAPI() {
                     put("x-player-key", playerKey!!)
                 }
             }
-            val dynamicApiPaths = mutableListOf<String>()
             val apiQueue = mutableListOf<String>()
+            val visitedApi = linkedSetOf<String>()
+
+            fun parseApiJsonBody(body: String, targetStreams: MutableList<String>) {
+                streamRegex.findAll(body).forEach { m ->
+                    if (!isSubtitleUrl(m.value) && !discoveredStreams.contains(m.value) && !targetStreams.contains(m.value)) {
+                        targetStreams += m.value
+                    }
+                }
+                runCatching {
+                    val obj = JSONObject(body)
+                    val sourcesArr = obj.optJSONArray("sources")
+                    if (sourcesArr != null) {
+                        for (i in 0 until sourcesArr.length()) {
+                            val sObj = sourcesArr.optJSONObject(i) ?: continue
+                            val tracksArr = sObj.optJSONArray("tracks")
+                            if (tracksArr != null) {
+                                for (tIdx in 0 until tracksArr.length()) {
+                                    val tr = tracksArr.optJSONObject(tIdx) ?: continue
+                                    val trFile = tr.optString("file").trim()
+                                    val trLabel = tr.optString("label").ifBlank { "Sub #${tIdx + 1}" }
+                                    if (trFile.startsWith("http", true)) {
+                                        discoveredSubtitles.putIfAbsent(trFile, trLabel)
+                                    }
+                                }
+                            }
+                            listOf("url", "file", "src", "stream", "proxy", "link").forEach { key ->
+                                val rawVal = sObj.optString(key).trim()
+                                if (rawVal.isBlank()) return@forEach
+                                val absVal = when {
+                                    rawVal.startsWith("http", true) -> rawVal
+                                    rawVal.startsWith("/api/stream/") && !rawVal.contains("/subtitles") -> "$mainUrl$rawVal"
+                                    else -> ""
+                                }
+                                if (absVal.isNotBlank() && !isSubtitleUrl(absVal) &&
+                                    !discoveredStreams.contains(absVal) && !targetStreams.contains(absVal)
+                                ) {
+                                    targetStreams += absVal
+                                }
+                            }
+                        }
+                    }
+                }
+                Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
+                    .findAll(body)
+                    .forEach { m -> discoveredSubtitles.putIfAbsent(m.value, "") }
+            }
+
             if (apiBasePath.isNotBlank()) {
                 apiQueue.add(apiBasePath)
                 discoveredSourceIds.forEach { srcId -> apiQueue.add("$apiBasePath?source=$srcId") }
-                val visitedApi = linkedSetOf<String>()
                 var qIdx = 0
                 while (qIdx < apiQueue.size && visitedApi.size < 8) {
                     val apiUrl = apiQueue[qIdx++]
@@ -839,24 +982,8 @@ class VidNextProProvider : MainAPI() {
                         )
                         val body = apiRes.text.replace("\\/", "/")
                         val apiPath = apiUrl.removePrefix(mainUrl)
-                        trace.appendLine("API [$apiPath] -> HTTP ${apiRes.code}: ${body.take(800).replace("\n", " ")}")
-                        streamRegex.findAll(body).forEach { m ->
-                            if (!discoveredStreams.contains(m.value)) discoveredStreams += m.value
-                        }
-                        Regex("\"(?:url|src|file|stream|proxy)\"\\s*:\\s*\"([^\"]+)\"", RegexOption.IGNORE_CASE)
-                            .findAll(body)
-                            .forEach { m ->
-                                val rawVal = m.groupValues[1].trim()
-                                val absVal = when {
-                                    rawVal.startsWith("http", true) -> rawVal
-                                    rawVal.startsWith("/api/stream/") && !rawVal.contains("/subtitles") -> "$mainUrl$rawVal"
-                                    else -> ""
-                                }
-                                if (absVal.isNotBlank() && !discoveredStreams.contains(absVal)) {
-                                    discoveredStreams += absVal
-                                    dynamicApiPaths += absVal
-                                }
-                            }
+                        trace.appendLine("API [$apiPath] -> HTTP ${apiRes.code}: ${body.take(500).replace("\n", " ")}")
+                        parseApiJsonBody(body, discoveredStreams)
                         Regex("\"(?:source|sourceId|id)\"\\s*:\\s*\"([A-Za-z0-9_-]{2,14})\"")
                             .findAll(body)
                             .forEach { m ->
@@ -869,9 +996,6 @@ class VidNextProProvider : MainAPI() {
                                     }
                                 }
                             }
-                        Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
-                            .findAll(body)
-                            .forEach { m -> discoveredSubtitles.add(m.value) }
                     }.onFailure { err ->
                         val apiPath = apiUrl.removePrefix(mainUrl)
                         trace.appendLine("API [$apiPath] error: ${err.message}")
@@ -887,7 +1011,7 @@ class VidNextProProvider : MainAPI() {
                             trace.appendLine("API [${subEndpoint.removePrefix(mainUrl)}] -> HTTP ${subApiRes.code}: ${subBody.take(300).replace("\n", " ")}")
                             Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
                                 .findAll(subBody)
-                                .forEach { m -> discoveredSubtitles.add(m.value) }
+                                .forEach { m -> discoveredSubtitles.putIfAbsent(m.value, "") }
                         }
                     }
                 }
@@ -912,7 +1036,7 @@ class VidNextProProvider : MainAPI() {
                             trace.appendLine("Iframe HTTP ${subRes.code}, len=${subRes.text.length}")
                             val subHtml = subRes.text.replace("\\/", "/")
                             streamRegex.findAll(subHtml).forEach { m ->
-                                if (!discoveredStreams.contains(m.value)) discoveredStreams += m.value
+                                if (!isSubtitleUrl(m.value) && !discoveredStreams.contains(m.value)) discoveredStreams += m.value
                             }
                         }.onFailure { err ->
                             trace.appendLine("Iframe error: ${err.message}")
@@ -962,8 +1086,7 @@ class VidNextProProvider : MainAPI() {
                 trace.appendLine("WebView intercepted req headers: $interceptedHeaders")
                 if (sniffedUrl.isNotBlank() &&
                     sniffedUrl != embedUrl &&
-                    !sniffedUrl.contains(".vtt", ignoreCase = true) &&
-                    !sniffedUrl.contains(".srt", ignoreCase = true)
+                    !isSubtitleUrl(sniffedUrl)
                 ) {
                     discoveredStreams += sniffedUrl
                 }
@@ -1008,38 +1131,19 @@ class VidNextProProvider : MainAPI() {
 
                     val extraStreamsFromBridge = mutableListOf<String>()
                     val allBridgeApiTargets = (bridgeUrls.filter { it.startsWith("$mainUrl/api/", ignoreCase = true) } +
-                        apiQueue.filter { bridgeApiHeaders.isNotEmpty() }).distinct().take(8)
+                        apiQueue.filter { !visitedApi.contains(it) && bridgeApiHeaders.isNotEmpty() }).distinct().take(6)
                     allBridgeApiTargets.forEach { apiUrl ->
                         val apiProbe = WebViewStreamBridge.fetchAsync(apiUrl, extraHeaders = bridgeApiHeaders)
                         val apiBody = if (apiProbe.bytes.isNotEmpty()) String(apiProbe.bytes, Charsets.UTF_8).replace("\\/", "/") else ""
-                        trace.appendLine("WebView API [${apiUrl.removePrefix(mainUrl)}] -> HTTP ${apiProbe.status}: ${apiBody.take(600).replace("\n", " ")}")
+                        trace.appendLine("WebView API [${apiUrl.removePrefix(mainUrl)}] -> HTTP ${apiProbe.status}: ${apiBody.take(500).replace("\n", " ")}")
                         if (apiBody.isNotBlank()) {
-                            streamRegex.findAll(apiBody).forEach { m ->
-                                if (!discoveredStreams.contains(m.value) && !extraStreamsFromBridge.contains(m.value)) {
-                                    extraStreamsFromBridge += m.value
-                                }
-                            }
-                            Regex("\"(?:url|src|file|stream|proxy)\"\\s*:\\s*\"([^\"]+)\"", RegexOption.IGNORE_CASE)
-                                .findAll(apiBody)
-                                .forEach { m ->
-                                    val rawVal = m.groupValues[1].trim()
-                                    val absVal = when {
-                                        rawVal.startsWith("http", true) -> rawVal
-                                        rawVal.startsWith("/api/stream/") && !rawVal.contains("/subtitles") -> "$mainUrl$rawVal"
-                                        else -> ""
-                                    }
-                                    if (absVal.isNotBlank() && !discoveredStreams.contains(absVal) && !extraStreamsFromBridge.contains(absVal)) {
-                                        extraStreamsFromBridge += absVal
-                                    }
-                                }
-                            Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt)(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
-                                .findAll(apiBody)
-                                .forEach { m -> discoveredSubtitles.add(m.value) }
+                            parseApiJsonBody(apiBody, extraStreamsFromBridge)
                         }
                     }
 
                     bridgeUrls.filter {
-                        Regex("\\.(m3u8|mp4|mpd)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) &&
+                        !isSubtitleUrl(it) &&
+                            Regex("\\.(m3u8|mp4|mpd)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) &&
                             !discoveredStreams.contains(it) &&
                             !extraStreamsFromBridge.contains(it)
                     }.forEach { extraUrl ->
@@ -1176,8 +1280,9 @@ class VidNextProProvider : MainAPI() {
                 }
             }
 
-            discoveredSubtitles.forEachIndexed { idx, subUrl ->
-                subtitleCallback.invoke(SubtitleFile("VidNext Sub #${idx + 1}", subUrl))
+            discoveredSubtitles.entries.forEachIndexed { idx, (subUrl, subLabel) ->
+                val displayLabel = if (subLabel.isNotBlank()) "VidNext [$subLabel]" else "VidNext Sub #${idx + 1}"
+                subtitleCallback.invoke(SubtitleFile(displayLabel, subUrl))
             }
 
             doc.select("track[src], track[data-src]").forEach { track ->
