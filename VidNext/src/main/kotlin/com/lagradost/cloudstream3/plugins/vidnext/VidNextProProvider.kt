@@ -1,19 +1,385 @@
 package com.lagradost.cloudstream3.plugins.vidnext
 
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.util.Log
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
-import java.net.URLEncoder
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+
+private data class WebFetchResult(
+    val status: Int,
+    val contentType: String,
+    val contentRange: String,
+    val server: String,
+    val bytes: ByteArray,
+    val error: String? = null
+)
+
+private object WebViewStreamBridge {
+    private val reqCounter = AtomicLong(1L)
+    private val pending = ConcurrentHashMap<Long, CompletableDeferred<WebFetchResult>>()
+    private val capturedUrls = Collections.synchronizedList(mutableListOf<String>())
+
+    @Volatile
+    private var activeWebView: WebView? = null
+
+    @Volatile
+    private var currentBaseUrl: String = ""
+
+    @Volatile
+    private var pageReady: Boolean = false
+
+    val lastButtons = mutableListOf<String>()
+
+    private class JsBridge {
+        @JavascriptInterface
+        fun onOk(id: Long, status: Int, ct: String?, range: String?, srv: String?, b64: String?) {
+            val rawBytes = runCatching {
+                if (b64.isNullOrEmpty()) ByteArray(0) else Base64.decode(b64, Base64.DEFAULT)
+            }.getOrDefault(ByteArray(0))
+            pending.remove(id)?.complete(
+                WebFetchResult(
+                    status = status,
+                    contentType = ct.orEmpty(),
+                    contentRange = range.orEmpty(),
+                    server = srv.orEmpty(),
+                    bytes = rawBytes
+                )
+            )
+        }
+
+        @JavascriptInterface
+        fun onErr(id: Long, err: String?) {
+            pending.remove(id)?.complete(
+                WebFetchResult(
+                    status = -1,
+                    contentType = "",
+                    contentRange = "",
+                    server = "",
+                    bytes = ByteArray(0),
+                    error = err ?: "JS fetch failed"
+                )
+            )
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    suspend fun prepare(context: Context, embedUrl: String, trace: StringBuilder): List<String> {
+        capturedUrls.clear()
+        lastButtons.clear()
+        pageReady = false
+        currentBaseUrl = embedUrl
+
+        withContext(Dispatchers.Main) {
+            runCatching {
+                activeWebView?.stopLoading()
+                activeWebView?.destroy()
+            }
+            val wv = WebView(context.applicationContext)
+            wv.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                mediaPlaybackRequiresUserGesture = false
+            }
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+            wv.addJavascriptInterface(JsBridge(), "CS4WVBridge")
+            wv.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val u = request?.url?.toString().orEmpty()
+                    if (u.contains("palledanswer", true) ||
+                        u.contains("doubleclick", true) ||
+                        u.contains("googlesyndication", true) ||
+                        u.contains("cloudflareinsights", true)
+                    ) {
+                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                    if (u.startsWith("http") &&
+                        (u.contains("/api", true) ||
+                            u.contains(".m3u8", true) ||
+                            u.contains(".vtt", true) ||
+                            u.contains(".srt", true) ||
+                            u.contains("stream", true) ||
+                            u.contains("source", true))
+                    ) {
+                        if (!capturedUrls.contains(u)) capturedUrls.add(u)
+                    }
+                    if (Regex("\\.(ts|m4s|mp4|aac)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
+                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                    return null
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    pageReady = true
+                }
+            }
+            activeWebView = wv
+            wv.loadUrl(embedUrl)
+        }
+
+        val deadline = System.currentTimeMillis() + 6_500L
+        while (!pageReady && System.currentTimeMillis() < deadline) {
+            delay(150L)
+        }
+        delay(1_800L)
+
+        val infoDeferred = CompletableDeferred<String>()
+        withContext(Dispatchers.Main) {
+            val wv = activeWebView
+            if (wv == null) {
+                infoDeferred.complete("")
+            } else {
+                val js = "(function(){try{document.querySelectorAll('video').forEach(function(v){v.pause();});var btns=Array.from(document.querySelectorAll('button,[role=button],select option')).map(function(b){return (b.innerText||b.textContent||'').trim();}).filter(function(s){return s.length>0&&s.length<40;});var res=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return e.name;}):[];return JSON.stringify({btns:btns.slice(0,12),res:res.slice(0,20)});}catch(e){return '';}})();"
+                wv.evaluateJavascript(js) { raw ->
+                    infoDeferred.complete(raw.orEmpty())
+                }
+            }
+        }
+        val rawInfo = withTimeoutOrNull(2_000L) { infoDeferred.await() }.orEmpty()
+        if (rawInfo.isNotBlank() && rawInfo != "null" && rawInfo != "\"\"") {
+            runCatching {
+                val unquoted = if (rawInfo.startsWith("\"")) JSONObject("{\"v\":$rawInfo}").getString("v") else rawInfo
+                val obj = JSONObject(unquoted)
+                val btns = obj.optJSONArray("btns")
+                if (btns != null) {
+                    for (i in 0 until btns.length()) {
+                        val b = btns.optString(i)
+                        if (b.isNotBlank()) lastButtons.add(b)
+                    }
+                }
+                val resArr = obj.optJSONArray("res")
+                if (resArr != null) {
+                    for (i in 0 until resArr.length()) {
+                        val r = resArr.optString(i)
+                        if (r.startsWith("http") && !r.contains("palledanswer") && !r.contains("cloudflareinsights")) {
+                            if (!capturedUrls.contains(r)) capturedUrls.add(r)
+                        }
+                    }
+                }
+            }
+        }
+        if (lastButtons.isNotEmpty()) {
+            trace.appendLine("WebView DOM buttons: ${lastButtons.joinToString()}")
+        }
+        if (capturedUrls.isNotEmpty()) {
+            trace.appendLine("WebView network URLs (${capturedUrls.size}): ${capturedUrls.take(10).joinToString()}")
+        }
+        return capturedUrls.toList()
+    }
+
+    suspend fun fetchAsync(url: String, rangeHeader: String? = null): WebFetchResult {
+        val wv = activeWebView ?: return WebFetchResult(-1, "", "", "", ByteArray(0), "No active WebView")
+        val id = reqCounter.getAndIncrement()
+        val deferred = CompletableDeferred<WebFetchResult>()
+        pending[id] = deferred
+
+        val quotedUrl = JSONObject.quote(url)
+        val rangeLine = if (!rangeHeader.isNullOrBlank()) {
+            "hdrs['Range'] = ${JSONObject.quote(rangeHeader)};"
+        } else ""
+
+        val js = "(function(){var rid=$id;var hdrs={};$rangeLine" +
+            "fetch($quotedUrl,{method:'GET',headers:hdrs,credentials:'same-origin'})" +
+            ".then(function(r){var ct=r.headers.get('content-type')||'';var cr=r.headers.get('content-range')||'';var srv=r.headers.get('server')||'';" +
+            "return r.arrayBuffer().then(function(buf){var bytes=new Uint8Array(buf);var parts=[];" +
+            "for(var i=0;i<bytes.length;i+=4096){parts.push(String.fromCharCode.apply(null,bytes.subarray(i,i+4096)));}" +
+            "window.CS4WVBridge.onOk(rid,r.status,ct,cr,srv,btoa(parts.join('')));});})" +
+            ".catch(function(e){window.CS4WVBridge.onErr(rid,String(e));});})();"
+
+        withContext(Dispatchers.Main) {
+            wv.evaluateJavascript(js, null)
+        }
+        return withTimeoutOrNull(18_000L) { deferred.await() }
+            ?: run {
+                pending.remove(id)
+                WebFetchResult(-1, "", "", "", ByteArray(0), "WebView fetch timeout")
+            }
+    }
+
+    fun fetchSync(url: String, rangeHeader: String? = null): WebFetchResult =
+        runBlocking { fetchAsync(url, rangeHeader) }
+}
+
+private object LocalHlsProxy {
+    private val pool = Executors.newCachedThreadPool()
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var port: Int = -1
+
+    @Synchronized
+    fun ensureStarted(): String {
+        val existing = serverSocket
+        if (existing != null && !existing.isClosed && port > 0) {
+            return "http://127.0.0.1:$port"
+        }
+        val ss = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        serverSocket = ss
+        port = ss.localPort
+        val baseUrl = "http://127.0.0.1:$port"
+        pool.execute {
+            while (!ss.isClosed) {
+                val client = runCatching { ss.accept() }.getOrNull() ?: break
+                pool.execute { handleClient(client, baseUrl) }
+            }
+        }
+        return baseUrl
+    }
+
+    private fun handleClient(socket: Socket, proxyBase: String) {
+        socket.use { sock ->
+            sock.soTimeout = 20_000
+            val reader = BufferedInputStream(sock.getInputStream()).bufferedReader(Charsets.UTF_8)
+            val requestLine = reader.readLine() ?: return
+            val parts = requestLine.split(" ")
+            val method = parts.getOrNull(0) ?: "GET"
+            val path = parts.getOrNull(1) ?: "/"
+            var rangeHeader: String? = null
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                if (line.startsWith("Range:", ignoreCase = true)) {
+                    rangeHeader = line.substringAfter(":").trim()
+                }
+            }
+            val encodedTarget = path.substringAfter("?u=", "").substringBefore("&")
+            if (encodedTarget.isBlank()) {
+                writeHttp(sock, 400, "text/plain", "", ByteArray(0), method)
+                return
+            }
+            val targetUrl = URLDecoder.decode(encodedTarget, "UTF-8")
+            val result = WebViewStreamBridge.fetchSync(targetUrl, rangeHeader)
+            if (result.status !in 200..299) {
+                val errBody = (result.error ?: "Proxy HTTP ${result.status}").toByteArray(Charsets.UTF_8)
+                writeHttp(sock, if (result.status in 400..599) result.status else 502, "text/plain", "", errBody, method)
+                return
+            }
+
+            val isM3u8 = targetUrl.contains(".m3u8", ignoreCase = true) ||
+                result.contentType.contains("mpegurl", ignoreCase = true) ||
+                (result.bytes.size >= 7 && String(result.bytes, 0, 7, Charsets.UTF_8) == "#EXTM3U")
+
+            if (isM3u8) {
+                val rewritten = rewriteM3u8(String(result.bytes, Charsets.UTF_8), targetUrl, proxyBase)
+                writeHttp(
+                    sock = sock,
+                    status = 200,
+                    contentType = "application/vnd.apple.mpegurl",
+                    contentRange = "",
+                    body = rewritten.toByteArray(Charsets.UTF_8),
+                    method = method
+                )
+            } else {
+                writeHttp(
+                    sock = sock,
+                    status = result.status,
+                    contentType = result.contentType.ifBlank { "application/octet-stream" },
+                    contentRange = result.contentRange,
+                    body = result.bytes,
+                    method = method
+                )
+            }
+        }
+    }
+
+    fun rewriteM3u8(raw: String, sourceUrl: String, proxyBase: String): String {
+        val baseDir = sourceUrl.substringBeforeLast('/')
+        val hostRoot = Regex("https?://[^/]+").find(sourceUrl)?.value.orEmpty()
+        fun resolveAbs(u: String): String = when {
+            u.startsWith("http://", true) || u.startsWith("https://", true) -> u
+            u.startsWith("//") -> "https:$u"
+            u.startsWith("/") -> "$hostRoot$u"
+            else -> "$baseDir/$u"
+        }
+        fun wrap(abs: String): String = "$proxyBase/proxy?u=${URLEncoder.encode(abs, "UTF-8")}"
+
+        return raw.lines().joinToString("\n") { line ->
+            val trimmed = line.trim()
+            when {
+                trimmed.isEmpty() -> line
+                trimmed.startsWith("#") -> {
+                    Regex("URI=\"([^\"]+)\"").replace(line) { m ->
+                        val abs = resolveAbs(m.groupValues[1])
+                        "URI=\"${wrap(abs)}\""
+                    }
+                }
+                else -> wrap(resolveAbs(trimmed))
+            }
+        }
+    }
+
+    private fun writeHttp(
+        sock: Socket,
+        status: Int,
+        contentType: String,
+        contentRange: String,
+        body: ByteArray,
+        method: String
+    ) {
+        val statusText = when (status) {
+            200 -> "OK"
+            206 -> "Partial Content"
+            403 -> "Forbidden"
+            404 -> "Not Found"
+            else -> "Error"
+        }
+        val headers = buildString {
+            append("HTTP/1.1 $status $statusText\r\n")
+            append("Content-Type: $contentType\r\n")
+            append("Content-Length: ${body.size}\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            if (contentRange.isNotBlank()) append("Content-Range: $contentRange\r\n")
+            append("Access-Control-Allow-Origin: *\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        val out = sock.getOutputStream()
+        out.write(headers.toByteArray(Charsets.UTF_8))
+        if (!method.equals("HEAD", ignoreCase = true) && body.isNotEmpty()) {
+            out.write(body)
+        }
+        out.flush()
+    }
+}
 
 data class VidNextData(
     val tmdbId: String? = null,
@@ -220,19 +586,16 @@ class VidNextProProvider : MainAPI() {
         "Accept-Language" to "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
     )
 
-    private val mediaUserAgent =
-        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+    private val mediaUserAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
-    private val customCookies = emptyMap<String, String>()
+    private val customCookies = mapOf(
+        // Add non-empty cf_clearance or session cookies here
+    )
 
     private val activeCookies: Map<String, String>
         get() = customCookies.filterValues { it.isNotBlank() }
 
-    private val serverHints = listOf(
-        "VidNext Primary (HLS Multi)",
-        "Server Alpha (WebView Sniffer)",
-        "Server Backup (MP4 / Direct)"
-    )
+    private val serverHints = listOf("VidNext Primary (HLS Multi)", "Server Alpha (WebView Sniffer)", "Server Backup (MP4 / Direct)")
 
     override suspend fun loadLinks(
         data: String,
@@ -249,7 +612,11 @@ class VidNextProProvider : MainAPI() {
         val episode = payload?.episode
         val embedUrl = when {
             data.startsWith("http", ignoreCase = true) -> fixUrl(data)
-            payload?.isSeries == true && season != null && episode != null -> "$mainUrl/tv/$id/$season/$episode"
+            payload?.isSeries == true && season != null && episode != null -> {
+                val s = season
+                val e = episode
+                "$mainUrl/tv/$id/$s/$e"
+            }
             else -> "$mainUrl/movie/$id"
         }
         return extractFromVidNext(
@@ -301,7 +668,38 @@ class VidNextProProvider : MainAPI() {
                 .distinct()
                 .toMutableList()
 
-            if (discoveredStreams.isEmpty()) {
+            val bundlePath = Regex("src=\"(/assets/[^\"]+\\.js)\"").find(normalizedHtml)?.groupValues?.getOrNull(1)
+            if (bundlePath != null) {
+                val bundleUrl = fixUrl(bundlePath)
+                val cachedClues = cachedBundleClues[bundleUrl]
+                if (cachedClues != null) {
+                    trace.appendLine("JS bundle clues (cached): $cachedClues")
+                } else {
+                    runCatching {
+                        withTimeoutOrNull(5_000L) {
+                            app.get(bundleUrl, headers = pageHeaders, cookies = activeCookies).text
+                        }
+                    }.getOrNull()?.let { jsText ->
+                        val apiMatches = Regex("[\"'](/api/[^\"'\\s]{2,80}|https?://[^\"'\\s]*(?:api|embed|source|server|stream|cdn)[^\"'\\s]{0,80})[\"']", RegexOption.IGNORE_CASE)
+                            .findAll(jsText)
+                            .map { it.groupValues[1] }
+                            .filterNot {
+                                it.contains("w3.org", true) ||
+                                    it.contains("reactjs", true) ||
+                                    it.contains("cloudflare", true) ||
+                                    it.contains("palledanswer", true)
+                            }
+                            .distinct()
+                            .take(15)
+                            .toList()
+                        val clueSummary = apiMatches.joinToString()
+                        cachedBundleClues[bundleUrl] = clueSummary
+                        trace.appendLine("JS bundle clues (${apiMatches.size}): $clueSummary")
+                    }
+                }
+            }
+
+            if (discoveredStreams.isEmpty() && true) {
                 val iframes = doc.select("iframe[src], iframe[data-src]")
                 trace.appendLine("Nested iframes found: ${iframes.size}")
                 iframes.forEach { iframe ->
@@ -388,33 +786,113 @@ class VidNextProProvider : MainAPI() {
                     interceptedHeaders = interceptedHeaders,
                     trace = trace
                 )
-                if (preflightCode !in 200..299) {
-                    hasHttpFailure = true
-                }
-                val cleanExtraHeaders = workingHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
-                if (streamUrl.contains(".m3u8", ignoreCase = true)) {
-                    emittedCount += emitM3u8WithQualities(
-                        sourceLabel = label,
-                        masterUrl = streamUrl,
-                        refererUrl = workingReferer,
-                        playbackHeaders = workingHeaders,
-                        cleanExtraHeaders = cleanExtraHeaders,
-                        callback = callback
-                    )
+                if (preflightCode in 200..299) {
+                    val cleanExtraHeaders = workingHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
+                    if (streamUrl.contains(".m3u8", ignoreCase = true)) {
+                        emittedCount += emitM3u8WithQualities(
+                            sourceLabel = label,
+                            masterUrl = streamUrl,
+                            refererUrl = workingReferer,
+                            playbackHeaders = workingHeaders,
+                            cleanExtraHeaders = cleanExtraHeaders,
+                            callback = callback
+                        )
+                    } else {
+                        callback.invoke(
+                            newExtractorLink(
+                                source = label,
+                                name = "$label [Direct]",
+                                url = streamUrl,
+                                type = if (streamUrl.contains(".mpd", true)) ExtractorLinkType.DASH else ExtractorLinkType.VIDEO
+                            ) {
+                                this.referer = workingReferer
+                                this.headers = cleanExtraHeaders
+                                this.quality = Qualities.Unknown.value
+                            }
+                        )
+                        emittedCount++
+                    }
                 } else {
-                    callback.invoke(
-                        newExtractorLink(
-                            source = label,
-                            name = "$label [Direct]",
-                            url = streamUrl,
-                            type = if (streamUrl.contains(".mpd", true)) ExtractorLinkType.DASH else ExtractorLinkType.VIDEO
-                        ) {
-                            this.referer = workingReferer
-                            this.headers = cleanExtraHeaders
-                            this.quality = Qualities.Unknown.value
+                    val ctx = appContext
+                    var proxySucceeded = false
+                    if (ctx != null) {
+                        val bridgeUrls = runCatching {
+                            WebViewStreamBridge.prepare(ctx, embedUrl, trace)
+                        }.getOrDefault(emptyList())
+                        bridgeUrls.filter {
+                            Regex("\\.(m3u8|mp4|mpd)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) &&
+                                !discoveredStreams.contains(it)
+                        }.forEach { extraUrl ->
+                            trace.appendLine("Extra stream from WebView: $extraUrl")
                         }
-                    )
-                    emittedCount++
+
+                        val wvProbe = WebViewStreamBridge.fetchAsync(streamUrl)
+                        val wvErrPart = if (!wvProbe.error.isNullOrBlank()) ", err=${wvProbe.error}" else ""
+                        trace.appendLine(
+                            "WebView fetch(stream) -> HTTP ${wvProbe.status} (srv=${wvProbe.server}, ct=${wvProbe.contentType}, len=${wvProbe.bytes.size}$wvErrPart)"
+                        )
+                        if (wvProbe.status in 200..299 && wvProbe.bytes.isNotEmpty()) {
+                            val proxyBase = LocalHlsProxy.ensureStarted()
+                            val proxyMasterUrl = "$proxyBase/proxy?u=${URLEncoder.encode(streamUrl, "UTF-8")}"
+                            if (streamUrl.contains(".m3u8", ignoreCase = true) || wvProbe.contentType.contains("mpegurl", ignoreCase = true)) {
+                                val playlistText = String(wvProbe.bytes, Charsets.UTF_8)
+                                emittedCount += emitM3u8FromText(
+                                    sourceLabel = "$label [WV-Proxy]",
+                                    masterUrl = streamUrl,
+                                    proxyMasterUrl = proxyMasterUrl,
+                                    proxyBase = proxyBase,
+                                    playlistText = playlistText,
+                                    callback = callback
+                                )
+                            } else {
+                                callback.invoke(
+                                    newExtractorLink(
+                                        source = "$label [WV-Proxy]",
+                                        name = "$label [WV-Proxy Direct]",
+                                        url = proxyMasterUrl,
+                                        type = if (streamUrl.contains(".mpd", true)) ExtractorLinkType.DASH else ExtractorLinkType.VIDEO
+                                    ) {
+                                        this.referer = ""
+                                        this.quality = Qualities.Unknown.value
+                                    }
+                                )
+                                emittedCount++
+                            }
+                            proxySucceeded = true
+                        } else if (wvProbe.bytes.isNotEmpty()) {
+                            val bodySnippet = String(wvProbe.bytes, Charsets.UTF_8).take(200).replace("\n", " ")
+                            trace.appendLine("  WebView fetch body: $bodySnippet")
+                        }
+                    }
+
+                    if (!proxySucceeded) {
+                        hasHttpFailure = true
+                        val cleanExtraHeaders = workingHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
+                        if (streamUrl.contains(".m3u8", ignoreCase = true)) {
+                            emittedCount += emitM3u8WithQualities(
+                                sourceLabel = label,
+                                masterUrl = streamUrl,
+                                refererUrl = workingReferer,
+                                playbackHeaders = workingHeaders,
+                                cleanExtraHeaders = cleanExtraHeaders,
+                                callback = callback
+                            )
+                        } else {
+                            callback.invoke(
+                                newExtractorLink(
+                                    source = label,
+                                    name = "$label [Direct]",
+                                    url = streamUrl,
+                                    type = if (streamUrl.contains(".mpd", true)) ExtractorLinkType.DASH else ExtractorLinkType.VIDEO
+                                ) {
+                                    this.referer = workingReferer
+                                    this.headers = cleanExtraHeaders
+                                    this.quality = Qualities.Unknown.value
+                                }
+                            )
+                            emittedCount++
+                        }
+                    }
                 }
             }
 
@@ -527,23 +1005,30 @@ class VidNextProProvider : MainAPI() {
                 if (isMp4) put("Range", "bytes=0-511")
                 if (wvCookie.isNotBlank()) put("Cookie", wvCookie)
             }
-            val probe = runCatching {
-                app.get(
-                    url = streamUrl,
-                    headers = reqHdrs,
-                    cookies = activeCookies,
-                    interceptor = cfKiller
-                )
+            var errMsg = ""
+            val res = try {
+                withTimeoutOrNull(4_500L) {
+                    app.get(
+                        url = streamUrl,
+                        headers = reqHdrs,
+                        cookies = activeCookies
+                    )
+                }
+            } catch (t: Throwable) {
+                errMsg = "${t.javaClass.simpleName}: ${t.message}"
+                null
             }
-            val res = probe.getOrNull()
             val code = res?.code ?: -1
             lastCode = code
             val srv = res?.headers?.get("server") ?: res?.headers?.get("Server") ?: ""
-            trace.appendLine("Preflight [ref=${ref.ifBlank { "none" }} | org=${hdrs["Origin"].orEmpty()} | sec=${hdrs.containsKey("Sec-Fetch-Site")}] -> HTTP $code (srv=$srv)")
+            val errPart = if (errMsg.isNotBlank()) ", err=$errMsg" else ""
+            trace.appendLine(
+                "Preflight [ref=${ref.ifBlank { "none" }} | org=${hdrs["Origin"].orEmpty()} | sec=${hdrs.containsKey("Sec-Fetch-Site")}] -> HTTP $code (srv=$srv$errPart)"
+            )
             if (code in 200..299) {
                 return Triple(ref, if (wvCookie.isNotBlank()) hdrs + ("Cookie" to wvCookie) else hdrs, code)
-            } else if (res != null && res.text.isNotBlank()) {
-                trace.appendLine("  403/Err body: ${res.text.take(240).replace("\n", " ")}")
+            } else if (res != null && res.text.isNotBlank() && lastCode == code) {
+                trace.appendLine("  403/Err body: ${res.text.take(200).replace("\n", " ")}")
             }
         }
         val fallbackHeaders = linkedMapOf("User-Agent" to interceptedUa, "Accept" to "*/*")
@@ -552,6 +1037,70 @@ class VidNextProProvider : MainAPI() {
             capturedIframes.firstOrNull()?.let { Regex("https?://[^/]+").find(it)?.value?.plus("/") } ?: "$mainUrl/"
         }
         return Triple(fallbackRef, fallbackHeaders, lastCode)
+    }
+
+    private suspend fun emitM3u8FromText(
+        sourceLabel: String,
+        masterUrl: String,
+        proxyMasterUrl: String,
+        proxyBase: String,
+        playlistText: String,
+        callback: (ExtractorLink) -> Unit
+    ): Int {
+        var count = 0
+        callback.invoke(
+            newExtractorLink(
+                source = sourceLabel,
+                name = "$sourceLabel (Auto)",
+                url = proxyMasterUrl,
+                type = ExtractorLinkType.M3U8
+            ) {
+                this.referer = ""
+                this.quality = Qualities.Unknown.value
+            }
+        )
+        count++
+
+        var pendingResHeight: Int? = null
+        val baseDir = masterUrl.substringBeforeLast('/')
+        val hostRoot = Regex("https?://[^/]+").find(masterUrl)?.value ?: ""
+        playlistText.lines().forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                pendingResHeight = Regex("RESOLUTION=\\d+x(\\d+)").find(line)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            } else if (line.isNotEmpty() && !line.startsWith("#") && pendingResHeight != null) {
+                val absVariant = when {
+                    line.startsWith("http") -> line
+                    line.startsWith("/") -> "$hostRoot$line"
+                    else -> "$baseDir/$line"
+                }
+                val proxyVariantUrl = "$proxyBase/proxy?u=${URLEncoder.encode(absVariant, "UTF-8")}"
+                val height = pendingResHeight!!
+                val qualityVal = when {
+                    height >= 2160 -> Qualities.P2160.value
+                    height >= 1440 -> Qualities.P1440.value
+                    height >= 1080 -> Qualities.P1080.value
+                    height >= 720 -> Qualities.P720.value
+                    height >= 480 -> Qualities.P480.value
+                    height >= 360 -> Qualities.P360.value
+                    else -> Qualities.Unknown.value
+                }
+                callback.invoke(
+                    newExtractorLink(
+                        source = sourceLabel,
+                        name = "$sourceLabel ${height}p",
+                        url = proxyVariantUrl,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = ""
+                        this.quality = qualityVal
+                    }
+                )
+                count++
+                pendingResHeight = null
+            }
+        }
+        return count
     }
 
     private suspend fun emitM3u8WithQualities(
@@ -586,8 +1135,7 @@ class VidNextProProvider : MainAPI() {
             lines.forEach { rawLine ->
                 val line = rawLine.trim()
                 if (line.startsWith("#EXT-X-STREAM-INF")) {
-                    val res = Regex("RESOLUTION=\\d+x(\\d+)").find(line)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                    pendingResHeight = res
+                    pendingResHeight = Regex("RESOLUTION=\\d+x(\\d+)").find(line)?.groupValues?.getOrNull(1)?.toIntOrNull()
                 } else if (line.isNotEmpty() && !line.startsWith("#") && pendingResHeight != null) {
                     val variantUrl = when {
                         line.startsWith("http") -> line
@@ -629,6 +1177,8 @@ class VidNextProProvider : MainAPI() {
 
         @Volatile
         var appContext: Context? = null
+
+        private val cachedBundleClues = ConcurrentHashMap<String, String>()
     }
 
     private fun copyLogToClipboard(tag: String, content: String, showToastNotice: Boolean = false) {
