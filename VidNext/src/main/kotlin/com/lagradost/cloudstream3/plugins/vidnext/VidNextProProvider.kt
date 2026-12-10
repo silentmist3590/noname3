@@ -106,7 +106,12 @@ private object WebViewStreamBridge {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun prepare(context: Context, embedUrl: String, trace: StringBuilder): List<String> =
+    suspend fun prepare(
+        context: Context,
+        embedUrl: String,
+        trace: StringBuilder,
+        blockedHosts: Set<String> = emptySet<String>()
+    ): List<String> =
         suspendCoroutine { cont ->
             workerPool.execute {
                 runCatching {
@@ -136,6 +141,7 @@ private object WebViewStreamBridge {
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 val u = request?.url?.toString().orEmpty()
+                                val reqHost = request?.url?.host?.lowercase().orEmpty()
                                 val cleanU = u.substringBefore('?').substringBefore('#').lowercase()
                                 if (u.contains("palledanswer", true) ||
                                     u.contains("doubleclick", true) ||
@@ -143,6 +149,9 @@ private object WebViewStreamBridge {
                                     u.contains("cloudflareinsights", true)
                                 ) {
                                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                }
+                                val isBlockedHost = blockedHosts.any { bh ->
+                                    reqHost == bh || reqHost.endsWith(".$bh") || u.contains(bh, ignoreCase = true)
                                 }
                                 val isSub = cleanU.endsWith(".vtt") || cleanU.endsWith(".srt") ||
                                     cleanU.endsWith(".ass") || cleanU.endsWith(".ssa") ||
@@ -173,6 +182,16 @@ private object WebViewStreamBridge {
                                         }
                                     }
                                 }
+                                if (isBlockedHost) {
+                                    return WebResourceResponse(
+                                        "text/plain",
+                                        "utf-8",
+                                        403,
+                                        "Forbidden",
+                                        mapOf("Access-Control-Allow-Origin" to "*"),
+                                        ByteArrayInputStream("Forbidden".toByteArray())
+                                    )
+                                }
                                 if (Regex("\\.(ts|m4s|aac)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
                                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                 }
@@ -189,8 +208,9 @@ private object WebViewStreamBridge {
 
                     pageLatch.await(6_500L, TimeUnit.MILLISECONDS)
 
+                    // Chờ tối đa ~10.8s (thoát sớm ngay khi bắt được stream không nằm trong danh sách 403)
                     var infoObj: JSONObject? = null
-                    for (attempt in 0 until 8) {
+                    for (attempt in 0 until 18) {
                         Thread.sleep(600L)
                         val infoLatch = CountDownLatch(1)
                         val infoRef = AtomicReference("")
@@ -223,21 +243,19 @@ private object WebViewStreamBridge {
                                 infoObj = parsed
                                 val vidsArr = parsed.optJSONArray("vids")
                                 if (vidsArr != null) {
-                                    for (i in 0 until vidsArr.length()) {
-                                        val v = vidsArr.optString(i)
-                                        if (v.startsWith("http")) {
-                                            synchronized(capturedUrls) {
-                                                if (!capturedUrls.contains(v)) capturedUrls.add(v)
-                                            }
+                                    synchronized(capturedUrls) {
+                                        for (i in 0 until vidsArr.length()) {
+                                            val v = vidsArr.optString(i)
+                                            if (v.startsWith("http") && !capturedUrls.contains(v)) capturedUrls.add(v)
                                         }
                                     }
                                 }
                                 val resArr = parsed.optJSONArray("res")
                                 if (resArr != null) {
-                                    for (i in 0 until resArr.length()) {
-                                        val r = resArr.optString(i)
-                                        if (r.startsWith("http") && !r.contains("palledanswer") && !r.contains("cloudflareinsights")) {
-                                            synchronized(capturedUrls) {
+                                    synchronized(capturedUrls) {
+                                        for (i in 0 until resArr.length()) {
+                                            val r = resArr.optString(i)
+                                            if (r.startsWith("http") && !r.contains("palledanswer") && !r.contains("cloudflareinsights")) {
                                                 if (!capturedUrls.contains(r)) capturedUrls.add(r)
                                             }
                                         }
@@ -248,10 +266,12 @@ private object WebViewStreamBridge {
                         val hasNonBlockedVideo = synchronized(capturedUrls) {
                             capturedUrls.any { u ->
                                 val cu = u.substringBefore('?').lowercase()
-                                !u.contains("tropascdn", true) &&
+                                val isBlocked = blockedHosts.any { bh -> u.contains(bh, ignoreCase = true) }
+                                !isBlocked &&
+                                    !u.contains("tropascdn", true) &&
                                     !cu.endsWith(".vtt") && !cu.endsWith(".srt") &&
                                     (cu.endsWith(".m3u8") || cu.endsWith(".mp4") || cu.endsWith(".mpd") ||
-                                        u.contains("hakunaymatata", true) || u.contains("dash-mpd", true))
+                                        u.contains("hakunaymatata", true) || u.contains("dash-mpd", true) || u.contains("nextclickcdn", true))
                             }
                         }
                         if (hasNonBlockedVideo) break
@@ -466,6 +486,7 @@ private object LocalHlsProxy {
             var bytes = ByteArray(0)
             var errMsg: String? = null
 
+            // 1) Thử OkHttp trước (dùng proxyClient tắt CookieJar để giữ nguyên Cookie Edge-Cache)
             runCatching {
                 val reqBuilder = okhttp3.Request.Builder().url(targetUrl)
                 val hasCustomUa = extraHeaders.keys.any { it.equals("User-Agent", ignoreCase = true) }
@@ -494,6 +515,7 @@ private object LocalHlsProxy {
                 errMsg = err.message
             }
 
+            // 2) Fallback sang WebView fetch() nếu không có Cookie đặc biệt và OkHttp lỗi/403
             if ((status !in 200..299 || bytes.isEmpty()) && !extraHeaders.containsKey("Cookie")) {
                 val result = WebViewStreamBridge.fetchSync(targetUrl, rangeHeader, extraHeaders)
                 status = result.status
@@ -552,6 +574,7 @@ private object LocalHlsProxy {
                 } else if (headAscii.startsWith("WEBVTT")) {
                     finalCt = "text/vtt"
                 } else {
+                    // Tìm sync byte TS 0x47 (cách nhau 188 byte) để bỏ phần đầu giả PNG nếu có
                     val maxScan = minOf(bytes.size - 377, 4096)
                     for (i in 0..maxScan) {
                         if (bytes[i] == 0x47.toByte() &&
@@ -962,12 +985,13 @@ class VidNextProProvider : MainAPI() {
                 .distinct()
                 .toMutableList()
 
+            // 1) Soi JS bundle để lấy x-player-key, cơ chế giải mã sources[].link & mã source=
             val bundlePath = Regex("src=\"(/assets/[^\"]+\\.js)\"").find(normalizedHtml)?.groupValues?.getOrNull(1)
             val discoveredSourceIds = linkedSetOf("f3xr")
             var playerKey: String? = null
             if (bundlePath != null) {
                 val bundleUrl = fixUrl(bundlePath)
-                val cacheKey = "$bundleUrl#v3"
+                val cacheKey = "$bundleUrl#v4"
                 val cachedClues = cachedBundleClues[cacheKey]
                 val cachedKey = cachedBundleKeys[cacheKey]
                 if (cachedClues != null && !cachedKey.isNullOrBlank()) {
@@ -991,9 +1015,9 @@ class VidNextProProvider : MainAPI() {
                     }.getOrNull()?.let { jsText ->
                         val directKey = Regex("[\"']x-player-key[\"']\\s*:\\s*[\"']([A-Za-z0-9_-]{16,128})[\"']", RegexOption.IGNORE_CASE)
                             .find(jsText)?.groupValues?.getOrNull(1)
-                        val varName = Regex("[\"']x-player-key[\"']\\s*:\\s*([A-Za-z_$][A-Za-z0-9_$]*)", RegexOption.IGNORE_CASE)
+                        val varName = Regex("[\"']x-player-key[\"']\\s*:\\s*([A-Za-z_\$][A-Za-z0-9_\$]*)", RegexOption.IGNORE_CASE)
                             .find(jsText)?.groupValues?.getOrNull(1)
-                        val varValue = if (varName != null) {
+                        val varValue = if (!varName.isNullOrBlank()) {
                             Regex("(?:^|[,;\\s])" + Regex.escape(varName) + "\\s*=\\s*[\"'`]([A-Za-z0-9_-]{16,128})[\"'`]")
                                 .find(jsText)?.groupValues?.getOrNull(1)
                         } else null
@@ -1013,12 +1037,12 @@ class VidNextProProvider : MainAPI() {
                             .distinct()
                             .take(10)
                             .toMutableList()
-                        Regex("x-player-key|f3xr|/api/stream/v1/(?:movie|tv)|dash-mpd|nextclickcdn|e716f19ab4d25edc|\\.sources\\b|\\.link\\b", RegexOption.IGNORE_CASE)
+                        Regex("x-player-key|f3xr|/api/stream/v1/|dash-mpd|nextclickcdn|e716f19ab4d25edc", RegexOption.IGNORE_CASE)
                             .findAll(jsText)
                             .take(8)
                             .forEach { m ->
                                 val start = maxOf(0, m.range.first - 80)
-                                val end = minOf(jsText.length, m.range.last + 220)
+                                val end = minOf(jsText.length, m.range.last + 260)
                                 val snippet = jsText.substring(start, end).replace("\n", " ")
                                 apiMatches += "CTX[$snippet]"
                             }
@@ -1035,6 +1059,7 @@ class VidNextProProvider : MainAPI() {
                 }
             }
 
+            // 2) Gọi trực tiếp VidNext Stream API (/api/stream/v1/movie/{id} & ?source=...) kèm x-player-key
             val discoveredSubtitles = linkedMapOf<String, String>()
             val apiBasePath = run {
                 val cleanEmbed = embedUrl.substringBefore("?")
@@ -1260,11 +1285,19 @@ class VidNextProProvider : MainAPI() {
                 )
             }
 
+            // Nếu chưa có stream HTTP 200 nào, dùng WebViewStreamBridge để đọc nội dung /api/stream/v1 và bắt link fallback
             if (workingDirectCandidates.isEmpty()) {
                 val ctx = appContext
                 if (ctx != null) {
+                    val blockedHosts = failedCandidates.mapNotNull { (failedUrl, _, _) ->
+                        Regex("https?://([^/:?#]+)", RegexOption.IGNORE_CASE)
+                            .find(failedUrl)?.groupValues?.getOrNull(1)?.lowercase()
+                    }.toSet()
+                    if (blockedHosts.isNotEmpty()) {
+                        trace.appendLine("WebView blocked failed hosts: ${blockedHosts.joinToString()}")
+                    }
                     val bridgeUrls = runCatching {
-                        WebViewStreamBridge.prepare(ctx, embedUrl, trace)
+                        WebViewStreamBridge.prepare(ctx, embedUrl, trace, blockedHosts)
                     }.getOrDefault(emptyList())
 
                     val bridgeApiHeaders = linkedMapOf<String, String>().apply {
@@ -1272,6 +1305,7 @@ class VidNextProProvider : MainAPI() {
                         putAll(WebViewStreamBridge.getCapturedApiHeaders())
                     }
 
+                    // Đọc JSON của các endpoint /api/stream/ trên chính VidNext qua same-origin fetch kèm x-player-key
                     val extraStreamsFromBridge = mutableListOf<String>()
                     val allBridgeApiTargets = (bridgeUrls.filter { it.startsWith("$mainUrl/api/", ignoreCase = true) } +
                         apiQueue.filter { !visitedApi.contains(it) && bridgeApiHeaders.isNotEmpty() }).distinct().take(6)
@@ -1288,7 +1322,8 @@ class VidNextProProvider : MainAPI() {
                         !isSubtitleUrl(it) &&
                             (Regex("\\.(m3u8|mp4|mpd)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) ||
                                 it.contains("dash-mpd", true) ||
-                                it.contains("hakunaymatata", true)) &&
+                                it.contains("hakunaymatata", true) ||
+                                it.contains("nextclickcdn", true)) &&
                             !discoveredStreams.contains(it) &&
                             !extraStreamsFromBridge.contains(it)
                     }.forEach { extraUrl ->
@@ -1314,10 +1349,12 @@ class VidNextProProvider : MainAPI() {
                         )
                     }
 
+                    // Nếu vẫn chưa có direct HTTP 200, thử WebView Proxy trên các stream tìm được
                     if (workingDirectCandidates.isEmpty()) {
                         val proxyCandidates = (extraStreamsFromBridge + discoveredStreams).distinct()
                         for ((idx, candidateUrl) in proxyCandidates.withIndex()) {
-                            if (candidateUrl.contains("tropascdn", true)) continue
+                            val isBlocked = blockedHosts.any { bh -> candidateUrl.contains(bh, ignoreCase = true) }
+                            if (isBlocked || candidateUrl.contains("tropascdn", true)) continue
                             val hdrsForCand = if (candidateUrl.startsWith(mainUrl, ignoreCase = true)) bridgeApiHeaders else emptyMap<String, String>()
                             val wvProbe = WebViewStreamBridge.fetchAsync(candidateUrl, extraHeaders = hdrsForCand)
                             val wvErrPart = if (!wvProbe.error.isNullOrBlank()) ", err=${wvProbe.error}" else ""
@@ -1335,6 +1372,7 @@ class VidNextProProvider : MainAPI() {
                 }
             }
 
+            // Ưu tiên phát các link HTTP 200 thành công; chỉ fallback link lỗi nếu không có link nào sống
             workingDirectCandidates.forEach { (streamUrl, label, refAndHdrs) ->
                 val (workingReferer, workingHeaders) = refAndHdrs
                 val cleanExtraHeaders = workingHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
@@ -1355,6 +1393,7 @@ class VidNextProProvider : MainAPI() {
                     val mpdPointsToDeadCdn = mpdBody.contains("nextclickcdn", ignoreCase = true)
                     val needsCookieProxy = mpdPointsToDeadCdn || cleanExtraHeaders.containsKey("Cookie")
                     if (needsCookieProxy) {
+                        // Proxy trước để đảm bảo Cookie: Edge-Cache-Cookie được gửi kèm mọi segment và sửa BaseURL tương đối
                         emitDashProxyLink(label, streamUrl, workingHeaders, callback)
                         emittedCount++
                         if (!mpdPointsToDeadCdn) {
@@ -1448,6 +1487,7 @@ class VidNextProProvider : MainAPI() {
                 subtitleCallback.invoke(SubtitleFile(displayLabel, subUrl))
             }
 
+            // 1) Web <track> & embedded VTT/SRT subtitle extraction
             doc.select("track[src], track[data-src]").forEach { track ->
                 val subUrl = track.attr("src").ifBlank { track.attr("data-src") }
                 val lang = track.attr("label").ifBlank { track.attr("srclang").ifBlank { "Web Sub" } }
@@ -1602,7 +1642,7 @@ class VidNextProProvider : MainAPI() {
                     trace.appendLine("Decoded dash-mpd blob -> $directUrl (cookieLen=${cookie.length})")
                     out += Triple(directUrl, "Direct CDN", hdrs)
                     if (!fileName.equals("index.mpd", ignoreCase = true)) {
-                        out += Triple("${normBase}index.mpd", "Direct CDN Alt", hdrs)
+                        out += Triple("$normBase" + "index.mpd", "Direct CDN Alt", hdrs)
                     }
                 }
             }
@@ -1646,6 +1686,7 @@ class VidNextProProvider : MainAPI() {
             candidates += embedUrl to sameOriginHdrs
         }
 
+        // Nếu có Edge-Cache-Cookie từ blob=, ưu tiên thử không Referer & Referer vidnext.pro trước
         if (extraStreamHeaders.isNotEmpty()) {
             candidates += "" to (mapOf("User-Agent" to interceptedUa, "Accept" to "*/*") + extraStreamHeaders)
             candidates += "$mainUrl/" to (mapOf(
@@ -1661,6 +1702,7 @@ class VidNextProProvider : MainAPI() {
             ) + extraStreamHeaders)
         }
 
+        // 1) Replay đúng bộ header WebView đã gửi (kể cả sec-ch-ua*, Origin, Referer, User-Agent) + Sec-Fetch-*
         if (interceptedHeaders.isNotEmpty()) {
             val fullMap = linkedMapOf<String, String>()
             interceptedHeaders.forEach { (k, v) ->
@@ -1683,6 +1725,7 @@ class VidNextProProvider : MainAPI() {
             candidates += interceptedRef to map
         }
 
+        // 2) Thử từng iframe con mà VidNext đã nhúng
         capturedIframes.forEach { iframeUrl ->
             val iframeOrigin = Regex("https?://[^/]+").find(iframeUrl)?.value
             if (!iframeOrigin.isNullOrBlank()) {
@@ -1695,6 +1738,7 @@ class VidNextProProvider : MainAPI() {
             }
         }
 
+        // 3) Thử VidNext referer & tự refer CDN host & không Referer
         candidates += "$mainUrl/" to (mapOf(
             "User-Agent" to interceptedUa,
             "Accept" to "*/*",
@@ -1736,6 +1780,8 @@ class VidNextProProvider : MainAPI() {
             if (mergedCookie.isNotBlank()) reqHdrs["Cookie"] = mergedCookie
             var errMsg = ""
             val res = try {
+                // Không dùng cfKiller trong preflight để tránh treo 30s x 4 = 120s timeout toàn bộ loadLinks
+                // Nếu đã có Cookie thủ công (Edge-Cache-Cookie), truyền activeCookies rỗng để tránh ghi đè Cookie
                 app.get(
                     url = streamUrl,
                     headers = reqHdrs,
