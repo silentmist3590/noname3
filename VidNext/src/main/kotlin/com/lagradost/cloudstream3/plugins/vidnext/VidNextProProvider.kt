@@ -150,13 +150,17 @@ private object WebViewStreamBridge {
                                 val isMediaOrApi = !isSub && u.startsWith("http") &&
                                     (u.contains("/api/", true) ||
                                         Regex("\\.(m3u8|mp4|mpd|mkv|webm)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(u) ||
+                                        u.contains("dash-mpd", true) ||
+                                        u.contains("nextclickcdn", true) ||
                                         u.contains("tropascdn", true) ||
                                         u.contains("hakunaymatata", true) ||
                                         u.contains("workers.dev", true) ||
                                         u.contains("playlist", true) ||
                                         u.contains("manifest", true))
                                 if (isMediaOrApi) {
-                                    if (!capturedUrls.contains(u)) capturedUrls.add(u)
+                                    synchronized(capturedUrls) {
+                                        if (!capturedUrls.contains(u)) capturedUrls.add(u)
+                                    }
                                     if (u.contains("/api/", true)) {
                                         request?.requestHeaders?.forEach { (k, v) ->
                                             if (v.isNotBlank() &&
@@ -185,6 +189,7 @@ private object WebViewStreamBridge {
 
                     pageLatch.await(6_500L, TimeUnit.MILLISECONDS)
 
+                    // Chờ thêm tối đa ~4.8s để player JS giải mã link và fallback nếu server 1 lỗi 403
                     var infoObj: JSONObject? = null
                     for (attempt in 0 until 8) {
                         Thread.sleep(600L)
@@ -221,7 +226,11 @@ private object WebViewStreamBridge {
                                 if (vidsArr != null) {
                                     for (i in 0 until vidsArr.length()) {
                                         val v = vidsArr.optString(i)
-                                        if (v.startsWith("http") && !capturedUrls.contains(v)) capturedUrls.add(v)
+                                        if (v.startsWith("http")) {
+                                            synchronized(capturedUrls) {
+                                                if (!capturedUrls.contains(v)) capturedUrls.add(v)
+                                            }
+                                        }
                                     }
                                 }
                                 val resArr = parsed.optJSONArray("res")
@@ -229,17 +238,22 @@ private object WebViewStreamBridge {
                                     for (i in 0 until resArr.length()) {
                                         val r = resArr.optString(i)
                                         if (r.startsWith("http") && !r.contains("palledanswer") && !r.contains("cloudflareinsights")) {
-                                            if (!capturedUrls.contains(r)) capturedUrls.add(r)
+                                            synchronized(capturedUrls) {
+                                                if (!capturedUrls.contains(r)) capturedUrls.add(r)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                        val hasNonBlockedVideo = capturedUrls.any { u ->
-                            val cu = u.substringBefore('?').lowercase()
-                            !u.contains("tropascdn", true) &&
-                                !cu.endsWith(".vtt") && !cu.endsWith(".srt") &&
-                                (cu.endsWith(".m3u8") || cu.endsWith(".mp4") || cu.endsWith(".mpd") || u.contains("hakunaymatata", true))
+                        val hasNonBlockedVideo = synchronized(capturedUrls) {
+                            capturedUrls.any { u ->
+                                val cu = u.substringBefore('?').lowercase()
+                                !u.contains("tropascdn", true) &&
+                                    !cu.endsWith(".vtt") && !cu.endsWith(".srt") &&
+                                    (cu.endsWith(".m3u8") || cu.endsWith(".mp4") || cu.endsWith(".mpd") ||
+                                        u.contains("hakunaymatata", true) || u.contains("dash-mpd", true))
+                            }
                         }
                         if (hasNonBlockedVideo) break
                     }
@@ -262,11 +276,14 @@ private object WebViewStreamBridge {
                     if (capturedApiHeaders.isNotEmpty()) {
                         trace.appendLine("WebView captured API headers: $capturedApiHeaders")
                     }
-                    if (capturedUrls.isNotEmpty()) {
-                        trace.appendLine("WebView network URLs (${capturedUrls.size}): ${capturedUrls.take(15).joinToString()}")
+                    val finalUrls = synchronized(capturedUrls) { capturedUrls.toList() }
+                    if (finalUrls.isNotEmpty()) {
+                        trace.appendLine("WebView network URLs (${finalUrls.size}): ${finalUrls.take(15).joinToString()}")
                     }
+                    cont.resume(finalUrls)
+                }.onFailure {
+                    cont.resume(emptyList())
                 }
-                cont.resume(capturedUrls.toList())
             }
         }
 
@@ -329,7 +346,23 @@ private object WebViewStreamBridge {
 }
 
 private object LocalHlsProxy {
+    private data class DashSession(
+        val baseDirUrl: String,
+        val manifestUrl: String,
+        val headers: Map<String, String>
+    )
+
     private val pool = Executors.newCachedThreadPool()
+    private val dashSessions = ConcurrentHashMap<String, DashSession>()
+    private val dashCounter = AtomicLong(1L)
+
+    private val proxyClient by lazy {
+        app.baseClient.newBuilder()
+            .cookieJar(okhttp3.CookieJar.NO_COOKIES)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -356,9 +389,28 @@ private object LocalHlsProxy {
         return baseUrl
     }
 
+    fun registerDashSession(manifestUrl: String, headers: Map<String, String>): String {
+        val base = ensureStarted()
+        val id = "d${dashCounter.getAndIncrement()}"
+        val baseDir = manifestUrl.substringBeforeLast('/') + "/"
+        dashSessions[id] = DashSession(baseDir, manifestUrl, headers)
+        val fileName = manifestUrl.substringAfterLast('/').substringBefore('?').ifBlank { "manifest.mpd" }
+        return "$base/dash/$id/$fileName"
+    }
+
+    private fun resolveRelativeUrl(baseDirUrl: String, relPart: String): String {
+        val hostRoot = Regex("https?://[^/]+").find(baseDirUrl)?.value.orEmpty()
+        return when {
+            relPart.startsWith("http://", true) || relPart.startsWith("https://", true) -> relPart
+            relPart.startsWith("//") -> "https:$relPart"
+            relPart.startsWith("/") -> "$hostRoot$relPart"
+            else -> "${baseDirUrl.trimEnd('/')}/$relPart"
+        }
+    }
+
     private fun handleClient(socket: Socket, proxyBase: String) {
         socket.use { sock ->
-            sock.soTimeout = 20_000
+            sock.soTimeout = 25_000
             val reader = BufferedInputStream(sock.getInputStream()).bufferedReader(Charsets.UTF_8)
             val requestLine = reader.readLine() ?: return
             val parts = requestLine.split(" ")
@@ -372,12 +424,43 @@ private object LocalHlsProxy {
                     rangeHeader = line.substringAfter(":").trim()
                 }
             }
-            val encodedTarget = path.substringAfter("?u=", "").substringBefore("&")
-            if (encodedTarget.isBlank()) {
-                writeHttp(sock, 400, "text/plain", "", ByteArray(0), method)
-                return
+
+            var targetUrl = ""
+            var extraHeaders: Map<String, String> = emptyMap<String, String>()
+            var dashSessionId: String? = null
+            var dashSession: DashSession? = null
+
+            if (path.startsWith("/dash/")) {
+                val afterDash = path.removePrefix("/dash/")
+                val slashIdx = afterDash.indexOf('/')
+                if (slashIdx <= 0) {
+                    writeHttp(sock, 400, "text/plain", "", ByteArray(0), method)
+                    return
+                }
+                val sid = afterDash.substring(0, slashIdx)
+                val relPart = afterDash.substring(slashIdx + 1)
+                val sess = dashSessions[sid]
+                if (sess == null) {
+                    writeHttp(sock, 404, "text/plain", "", ByteArray(0), method)
+                    return
+                }
+                dashSessionId = sid
+                dashSession = sess
+                extraHeaders = sess.headers
+                targetUrl = if (relPart.substringBefore('?').endsWith(".mpd", ignoreCase = true)) {
+                    sess.manifestUrl
+                } else {
+                    resolveRelativeUrl(sess.baseDirUrl, relPart)
+                }
+            } else {
+                val encodedTarget = path.substringAfter("?u=", "").substringBefore("&")
+                if (encodedTarget.isBlank()) {
+                    writeHttp(sock, 400, "text/plain", "", ByteArray(0), method)
+                    return
+                }
+                targetUrl = URLDecoder.decode(encodedTarget, "UTF-8")
             }
-            val targetUrl = URLDecoder.decode(encodedTarget, "UTF-8")
+
             var status = -1
             var ct = ""
             var cr = ""
@@ -385,24 +468,35 @@ private object LocalHlsProxy {
             var errMsg: String? = null
 
             runCatching {
-                val reqBuilder = okhttp3.Request.Builder()
-                    .url(targetUrl)
-                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
-                    .header("Referer", "https://vidnext.pro/")
-                    .header("Origin", "https://vidnext.pro")
+                val reqBuilder = okhttp3.Request.Builder().url(targetUrl)
+                val hasCustomUa = extraHeaders.keys.any { it.equals("User-Agent", ignoreCase = true) }
+                if (!hasCustomUa) {
+                    reqBuilder.header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+                }
+                extraHeaders.forEach { (k, v) ->
+                    if (k.isNotBlank() && v.isNotBlank()) {
+                        reqBuilder.header(k, v)
+                    }
+                }
+                if (dashSession == null && extraHeaders.keys.none { it.equals("Referer", ignoreCase = true) }) {
+                    reqBuilder.header("Referer", "https://vidnext.pro/")
+                    reqBuilder.header("Origin", "https://vidnext.pro")
+                }
                 if (!rangeHeader.isNullOrBlank()) {
                     reqBuilder.header("Range", rangeHeader)
                 }
-                app.baseClient.newCall(reqBuilder.build()).execute().use { resp ->
+                proxyClient.newCall(reqBuilder.build()).execute().use { resp ->
                     status = resp.code
                     ct = resp.header("Content-Type").orEmpty()
                     cr = resp.header("Content-Range").orEmpty()
                     bytes = resp.body?.bytes() ?: ByteArray(0)
                 }
+            }.onFailure { err ->
+                errMsg = err.message
             }
 
-            if (status !in 200..299 || bytes.isEmpty()) {
-                val result = WebViewStreamBridge.fetchSync(targetUrl, rangeHeader)
+            if ((status !in 200..299 || bytes.isEmpty()) && !extraHeaders.containsKey("Cookie")) {
+                val result = WebViewStreamBridge.fetchSync(targetUrl, rangeHeader, extraHeaders)
                 status = result.status
                 ct = result.contentType
                 cr = result.contentRange
@@ -416,10 +510,13 @@ private object LocalHlsProxy {
                 return
             }
 
-            val headAscii = String(bytes, 0, minOf(bytes.size, 32), Charsets.ISO_8859_1)
-            val isM3u8 = targetUrl.contains(".m3u8", ignoreCase = true) ||
+            val headAscii = String(bytes, 0, minOf(bytes.size, 256), Charsets.ISO_8859_1)
+            val isM3u8 = targetUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true) ||
                 ct.contains("mpegurl", ignoreCase = true) ||
                 headAscii.trimStart().startsWith("#EXTM3U")
+            val isMpd = targetUrl.substringBefore('?').endsWith(".mpd", ignoreCase = true) ||
+                ct.contains("dash+xml", ignoreCase = true) ||
+                headAscii.contains("<MPD", ignoreCase = true)
 
             if (isM3u8) {
                 val rewritten = rewriteM3u8(String(bytes, Charsets.UTF_8), targetUrl, proxyBase)
@@ -431,13 +528,28 @@ private object LocalHlsProxy {
                     body = rewritten.toByteArray(Charsets.UTF_8),
                     method = method
                 )
+            } else if (isMpd) {
+                val rawMpd = String(bytes, Charsets.UTF_8)
+                val rewrittenMpd = if (dashSessionId != null && dashSession != null) {
+                    rewriteMpd(rawMpd, dashSessionId, dashSession, proxyBase)
+                } else {
+                    rawMpd
+                }
+                writeHttp(
+                    sock = sock,
+                    status = 200,
+                    contentType = "application/dash+xml",
+                    contentRange = "",
+                    body = rewrittenMpd.toByteArray(Charsets.UTF_8),
+                    method = method
+                )
             } else {
                 var outBytes = bytes
                 var finalCt = ct.ifBlank { "application/octet-stream" }
                 val isFmp4 = headAscii.contains("ftyp") || headAscii.contains("styp") ||
                     headAscii.contains("moof") || headAscii.contains("sidx") || headAscii.contains("emsg")
                 if (isFmp4) {
-                    finalCt = "video/mp4"
+                    finalCt = if (targetUrl.contains("audio", true)) "audio/mp4" else "video/mp4"
                 } else if (headAscii.startsWith("WEBVTT")) {
                     finalCt = "text/vtt"
                 } else {
@@ -462,6 +574,37 @@ private object LocalHlsProxy {
                     method = method
                 )
             }
+        }
+    }
+
+    private fun rewriteMpd(raw: String, sessionId: String, session: DashSession, proxyBase: String): String {
+        val baseUrlRegex = Regex("<BaseURL([^>]*)>([^<]+)</BaseURL>", RegexOption.IGNORE_CASE)
+        return baseUrlRegex.replace(raw) { m ->
+            val attrs = m.groupValues[1]
+            val inner = m.groupValues[2].trim()
+            val cleanInner = inner.substringBefore('?')
+            val rewritten = when {
+                inner.contains("nextclickcdn", ignoreCase = true) -> {
+                    "$proxyBase/dash/$sessionId/"
+                }
+                inner.startsWith("http://", true) || inner.startsWith("https://", true) -> {
+                    val subId = "d${dashCounter.getAndIncrement()}"
+                    if (cleanInner.endsWith(".mp4", true) || cleanInner.endsWith(".m4s", true) ||
+                        cleanInner.endsWith(".webm", true) || cleanInner.endsWith(".mkv", true)
+                    ) {
+                        val baseDir = inner.substringBeforeLast('/') + "/"
+                        val fileName = inner.substringAfterLast('/')
+                        dashSessions[subId] = DashSession(baseDir, session.manifestUrl, session.headers)
+                        "$proxyBase/dash/$subId/$fileName"
+                    } else {
+                        val normBase = if (inner.endsWith("/")) inner else "$inner/"
+                        dashSessions[subId] = DashSession(normBase, session.manifestUrl, session.headers)
+                        "$proxyBase/dash/$subId/"
+                    }
+                }
+                else -> inner
+            }
+            "<BaseURL$attrs>$rewritten</BaseURL>"
         }
     }
 
@@ -726,7 +869,7 @@ class VidNextProProvider : MainAPI() {
         "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
         "Origin" to "https://vidnext.pro",
         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language" to "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Accept-Language" to "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
     )
 
     private val mediaUserAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
@@ -825,7 +968,7 @@ class VidNextProProvider : MainAPI() {
             var playerKey: String? = null
             if (bundlePath != null) {
                 val bundleUrl = fixUrl(bundlePath)
-                val cacheKey = "$bundleUrl#v2"
+                val cacheKey = "$bundleUrl#v3"
                 val cachedClues = cachedBundleClues[cacheKey]
                 val cachedKey = cachedBundleKeys[cacheKey]
                 if (cachedClues != null && !cachedKey.isNullOrBlank()) {
@@ -851,7 +994,7 @@ class VidNextProProvider : MainAPI() {
                             .find(jsText)?.groupValues?.getOrNull(1)
                         val varName = Regex("[\"']x-player-key[\"']\\s*:\\s*([A-Za-z_$][A-Za-z0-9_$]*)", RegexOption.IGNORE_CASE)
                             .find(jsText)?.groupValues?.getOrNull(1)
-                        val varValue = if (!varName.isNullOrBlank()) {
+                        val varValue = if (varName != null) {
                             Regex("(?:^|[,;\\s])" + Regex.escape(varName) + "\\s*=\\s*[\"'`]([A-Za-z0-9_-]{16,128})[\"'`]")
                                 .find(jsText)?.groupValues?.getOrNull(1)
                         } else null
@@ -865,13 +1008,13 @@ class VidNextProProvider : MainAPI() {
                             trace.appendLine("JS playerKey NOT found (var=$varName)")
                         }
 
-                        val apiMatches = Regex("[`\"']([^`\"'\\s]{0,60}(?:/api/stream|source=|decrypt|atob)[^`\"'\\s]{0,80})[`\"']", RegexOption.IGNORE_CASE)
+                        val apiMatches = Regex("[`\"']([^`\"'\\s]{0,60}(?:/api/stream|source=|dash-mpd|nextclickcdn)[^`\"'\\s]{0,80})[`\"']", RegexOption.IGNORE_CASE)
                             .findAll(jsText)
                             .map { it.groupValues[1] }
                             .distinct()
                             .take(10)
                             .toMutableList()
-                        Regex("x-player-key|f3xr|/api/stream/v1/(?:movie|tv)|\\.sources\\b|\\.link\\b|fromCharCode|crypto\\.subtle", RegexOption.IGNORE_CASE)
+                        Regex("x-player-key|f3xr|/api/stream/v1/(?:movie|tv)|dash-mpd|nextclickcdn|e716f19ab4d25edc|\\.sources\\b|\\.link\\b", RegexOption.IGNORE_CASE)
                             .findAll(jsText)
                             .take(8)
                             .forEach { m ->
@@ -1036,7 +1179,7 @@ class VidNextProProvider : MainAPI() {
                             trace.appendLine("Iframe HTTP ${subRes.code}, len=${subRes.text.length}")
                             val subHtml = subRes.text.replace("\\/", "/")
                             streamRegex.findAll(subHtml).forEach { m ->
-                                if (!isSubtitleUrl(m.value) && !discoveredStreams.contains(m.value)) discoveredStreams += m.value
+                                if (!discoveredStreams.contains(m.value)) discoveredStreams += m.value
                             }
                         }.onFailure { err ->
                             trace.appendLine("Iframe error: ${err.message}")
@@ -1048,8 +1191,8 @@ class VidNextProProvider : MainAPI() {
             if (discoveredStreams.isEmpty()) {
                 trace.appendLine("Running WebViewResolver on: $embedUrl")
                 val resolver = WebViewResolver(
-                    interceptUrl = Regex("\\.(m3u8|mp4|mpd)(\\?.*)?$", RegexOption.IGNORE_CASE),
-                    additionalUrls = listOf(Regex("vidnext|stream|cdn|hls|manifest|playlist|master|api", RegexOption.IGNORE_CASE)),
+                    interceptUrl = Regex("(?:\\.(m3u8|mp4|mpd)(\\?.*)?$|dash-mpd)", RegexOption.IGNORE_CASE),
+                    additionalUrls = listOf(Regex("vidnext|stream|cdn|hls|manifest|playlist|master|api|dash-mpd|nextclickcdn|hakunaymatata", RegexOption.IGNORE_CASE)),
                     userAgent = null,
                     useOkhttp = false,
                     script = "(function(){setTimeout(function(){var b=document.querySelector('video,.play,[class*=play],button');if(b)b.click();},600);var f=Array.from(document.querySelectorAll('iframe')).map(function(x){return 'IFRAME:'+(x.src||x.getAttribute('data-src')||'');});var r=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return 'RES:'+e.name;}):[];return f.concat(r).join('\\n');})();",
@@ -1086,7 +1229,8 @@ class VidNextProProvider : MainAPI() {
                 trace.appendLine("WebView intercepted req headers: $interceptedHeaders")
                 if (sniffedUrl.isNotBlank() &&
                     sniffedUrl != embedUrl &&
-                    !isSubtitleUrl(sniffedUrl)
+                    !sniffedUrl.contains(".vtt", ignoreCase = true) &&
+                    !sniffedUrl.contains(".srt", ignoreCase = true)
                 ) {
                     discoveredStreams += sniffedUrl
                 }
@@ -1098,23 +1242,39 @@ class VidNextProProvider : MainAPI() {
             val workingProxyCandidates = mutableListOf<Triple<String, String, String>>()
             val failedCandidates = mutableListOf<Triple<String, String, Pair<String, Map<String, String>>>>()
             val detectedHlsUrls = linkedSetOf<String>()
+            val capturedMpdBodies = linkedMapOf<String, String>()
+
+            fun probeAndClassify(
+                rawUrl: String,
+                baseLabel: String,
+                effectiveKey: String?
+            ) {
+                val expanded = expandDashBlobCandidate(rawUrl, trace)
+                for ((candUrl, tagSuffix, candExtraHdrs) in expanded) {
+                    val label = if (tagSuffix.isNotBlank()) "$baseLabel ($tagSuffix)" else baseLabel
+                    val res = resolveWorkingPlaybackHeaders(
+                        streamUrl = candUrl,
+                        embedUrl = embedUrl,
+                        capturedIframes = capturedIframes,
+                        interceptedHeaders = interceptedHeaders,
+                        playerKey = effectiveKey,
+                        extraStreamHeaders = candExtraHdrs,
+                        detectedHlsUrls = detectedHlsUrls,
+                        capturedMpdBodies = capturedMpdBodies,
+                        trace = trace
+                    )
+                    if (res.third in 200..299) {
+                        workingDirectCandidates += Triple(candUrl, label, res.first to res.second)
+                        break
+                    } else {
+                        failedCandidates += Triple(candUrl, label, res.first to res.second)
+                    }
+                }
+            }
 
             discoveredStreams.distinct().forEachIndexed { idx, streamUrl ->
                 val label = serverHints.getOrElse(idx) { "$name Server #${idx + 1}" }
-                val res = resolveWorkingPlaybackHeaders(
-                    streamUrl = streamUrl,
-                    embedUrl = embedUrl,
-                    capturedIframes = capturedIframes,
-                    interceptedHeaders = interceptedHeaders,
-                    playerKey = playerKey,
-                    detectedHlsUrls = detectedHlsUrls,
-                    trace = trace
-                )
-                if (res.third in 200..299) {
-                    workingDirectCandidates += Triple(streamUrl, label, res.first to res.second)
-                } else {
-                    failedCandidates += Triple(streamUrl, label, res.first to res.second)
-                }
+                probeAndClassify(streamUrl, label, playerKey)
             }
 
             if (workingDirectCandidates.isEmpty()) {
@@ -1143,7 +1303,9 @@ class VidNextProProvider : MainAPI() {
 
                     bridgeUrls.filter {
                         !isSubtitleUrl(it) &&
-                            Regex("\\.(m3u8|mp4|mpd)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) &&
+                            (Regex("\\.(m3u8|mp4|mpd)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) ||
+                                it.contains("dash-mpd", true) ||
+                                it.contains("hakunaymatata", true)) &&
                             !discoveredStreams.contains(it) &&
                             !extraStreamsFromBridge.contains(it)
                     }.forEach { extraUrl ->
@@ -1154,25 +1316,13 @@ class VidNextProProvider : MainAPI() {
                     extraStreamsFromBridge.forEachIndexed { idx, extraUrl ->
                         trace.appendLine("Extra stream from WebView/API: $extraUrl")
                         val label = "$name Mirror #${idx + 1}"
-                        val res = resolveWorkingPlaybackHeaders(
-                            streamUrl = extraUrl,
-                            embedUrl = embedUrl,
-                            capturedIframes = capturedIframes,
-                            interceptedHeaders = interceptedHeaders,
-                            playerKey = effectiveKey,
-                            detectedHlsUrls = detectedHlsUrls,
-                            trace = trace
-                        )
-                        if (res.third in 200..299) {
-                            workingDirectCandidates += Triple(extraUrl, label, res.first to res.second)
-                        } else {
-                            failedCandidates += Triple(extraUrl, label, res.first to res.second)
-                        }
+                        probeAndClassify(extraUrl, label, effectiveKey)
                     }
 
                     if (workingDirectCandidates.isEmpty()) {
                         val proxyCandidates = (extraStreamsFromBridge + discoveredStreams).distinct()
                         for ((idx, candidateUrl) in proxyCandidates.withIndex()) {
+                            if (candidateUrl.contains("tropascdn", true)) continue
                             val hdrsForCand = if (candidateUrl.startsWith(mainUrl, ignoreCase = true)) bridgeApiHeaders else emptyMap<String, String>()
                             val wvProbe = WebViewStreamBridge.fetchAsync(candidateUrl, extraHeaders = hdrsForCand)
                             val wvErrPart = if (!wvProbe.error.isNullOrBlank()) ", err=${wvProbe.error}" else ""
@@ -1193,7 +1343,10 @@ class VidNextProProvider : MainAPI() {
             workingDirectCandidates.forEach { (streamUrl, label, refAndHdrs) ->
                 val (workingReferer, workingHeaders) = refAndHdrs
                 val cleanExtraHeaders = workingHeaders.filterKeys { !it.equals("Referer", ignoreCase = true) }
-                if (streamUrl.contains(".m3u8", ignoreCase = true) || detectedHlsUrls.contains(streamUrl)) {
+                val isHls = streamUrl.contains(".m3u8", ignoreCase = true) || detectedHlsUrls.contains(streamUrl)
+                val isDash = !isHls && (streamUrl.contains(".mpd", ignoreCase = true) || capturedMpdBodies.containsKey(streamUrl))
+
+                if (isHls) {
                     emittedCount += emitM3u8WithQualities(
                         sourceLabel = label,
                         masterUrl = streamUrl,
@@ -1202,13 +1355,56 @@ class VidNextProProvider : MainAPI() {
                         cleanExtraHeaders = cleanExtraHeaders,
                         callback = callback
                     )
+                } else if (isDash) {
+                    val mpdBody = capturedMpdBodies[streamUrl].orEmpty()
+                    val mpdPointsToDeadCdn = mpdBody.contains("nextclickcdn", ignoreCase = true)
+                    val needsCookieProxy = mpdPointsToDeadCdn || cleanExtraHeaders.containsKey("Cookie")
+
+                    suspend fun emitDirectDash() {
+                        callback.invoke(
+                            newExtractorLink(
+                                source = label,
+                                name = "$label [DASH Direct]",
+                                url = streamUrl,
+                                type = ExtractorLinkType.DASH
+                            ) {
+                                this.referer = workingReferer
+                                this.headers = cleanExtraHeaders
+                                this.quality = Qualities.Unknown.value
+                            }
+                        )
+                        emittedCount++
+                    }
+
+                    suspend fun emitProxyDash() {
+                        val proxyMpdUrl = LocalHlsProxy.registerDashSession(streamUrl, workingHeaders)
+                        callback.invoke(
+                            newExtractorLink(
+                                source = "$label [Proxy]",
+                                name = "$label [DASH Proxy]",
+                                url = proxyMpdUrl,
+                                type = ExtractorLinkType.DASH
+                            ) {
+                                this.referer = ""
+                                this.quality = Qualities.Unknown.value
+                            }
+                        )
+                        emittedCount++
+                    }
+
+                    if (needsCookieProxy) {
+                        emitProxyDash()
+                        if (!mpdPointsToDeadCdn) emitDirectDash()
+                    } else {
+                        emitDirectDash()
+                    }
                 } else {
                     callback.invoke(
                         newExtractorLink(
                             source = label,
                             name = "$label [Direct]",
                             url = streamUrl,
-                            type = if (streamUrl.contains(".mpd", true)) ExtractorLinkType.DASH else ExtractorLinkType.VIDEO
+                            type = ExtractorLinkType.VIDEO
                         ) {
                             this.referer = workingReferer
                             this.headers = cleanExtraHeaders
@@ -1323,16 +1519,75 @@ class VidNextProProvider : MainAPI() {
         }
     }
 
+    private fun getRawQueryParam(url: String, key: String): String? {
+        val q = url.substringAfter('?', "").substringBefore('#')
+        if (q.isEmpty()) return null
+        for (pair in q.split('&')) {
+            val eqIdx = pair.indexOf('=')
+            val k = if (eqIdx >= 0) pair.substring(0, eqIdx) else pair
+            if (k == key) {
+                val v = if (eqIdx >= 0) pair.substring(eqIdx + 1) else ""
+                return runCatching { URLDecoder.decode(v.replace("+", "%2B"), "UTF-8") }.getOrDefault(v)
+            }
+        }
+        return null
+    }
+
+    private fun expandDashBlobCandidate(
+        rawUrl: String,
+        trace: StringBuilder
+    ): List<Triple<String, String, Map<String, String>>> {
+        if (!rawUrl.contains("blob=", ignoreCase = true)) {
+            return listOf(Triple(rawUrl, "", emptyMap<String, String>()))
+        }
+        val out = mutableListOf<Triple<String, String, Map<String, String>>>()
+        runCatching {
+            val blobRaw = getRawQueryParam(rawUrl, "blob").orEmpty().trim()
+            if (blobRaw.isNotEmpty()) {
+                var normB64 = blobRaw.replace('-', '+').replace('_', '/').replace("\\s+".toRegex(), "")
+                while (normB64.length % 4 != 0) normB64 += "="
+                val decodedJson = String(Base64.decode(normB64, Base64.DEFAULT), Charsets.UTF_8)
+                val obj = JSONObject(decodedJson)
+                val base = obj.optString("base").trim()
+                val cookie = obj.optString("cookie").trim()
+                val fileName = getRawQueryParam(rawUrl, "filename")?.trim()?.takeIf { it.isNotBlank() } ?: "index_web.mpd"
+                if (base.startsWith("http", ignoreCase = true)) {
+                    val normBase = if (base.endsWith("/")) base else "$base/"
+                    val directUrl = "$normBase${fileName.trimStart('/')}"
+                    val hdrs = if (cookie.isNotBlank()) mapOf("Cookie" to cookie) else emptyMap<String, String>()
+                    trace.appendLine("Decoded dash-mpd blob -> $directUrl (cookieLen=${cookie.length})")
+                    out += Triple(directUrl, "Direct CDN", hdrs)
+                    if (!fileName.equals("index.mpd", ignoreCase = true)) {
+                        out += Triple("${normBase}index.mpd", "Direct CDN Alt", hdrs)
+                    }
+                }
+            }
+        }.onFailure { err ->
+            trace.appendLine("Decode dash-mpd blob error: ${err.message}")
+        }
+        out += Triple(rawUrl, "Proxy CDN", emptyMap<String, String>())
+        return out
+    }
+
     private suspend fun resolveWorkingPlaybackHeaders(
         streamUrl: String,
         embedUrl: String,
         capturedIframes: List<String>,
         interceptedHeaders: Map<String, String>,
         playerKey: String?,
+        extraStreamHeaders: Map<String, String> = emptyMap<String, String>(),
         detectedHlsUrls: MutableSet<String>,
+        capturedMpdBodies: MutableMap<String, String>? = null,
         trace: StringBuilder
     ): Triple<String, Map<String, String>, Int> {
         val candidates = mutableListOf<Pair<String, Map<String, String>>>()
+
+        val interceptedRef = interceptedHeaders.entries
+            .firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value.orEmpty()
+        val interceptedOrigin = interceptedHeaders.entries
+            .firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value.orEmpty()
+        val interceptedUa = interceptedHeaders.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: mediaUserAgent
 
         if (streamUrl.startsWith(mainUrl, ignoreCase = true)) {
             val sameOriginHdrs = linkedMapOf(
@@ -1347,12 +1602,21 @@ class VidNextProProvider : MainAPI() {
             candidates += embedUrl to sameOriginHdrs
         }
 
-        val interceptedRef = interceptedHeaders.entries
-            .firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value.orEmpty()
-        val interceptedOrigin = interceptedHeaders.entries
-            .firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value.orEmpty()
-        val interceptedUa = interceptedHeaders.entries
-            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: mediaUserAgent
+        if (extraStreamHeaders.isNotEmpty()) {
+            candidates += "" to (mapOf("User-Agent" to interceptedUa, "Accept" to "*/*") + extraStreamHeaders)
+            candidates += "$mainUrl/" to (mapOf(
+                "User-Agent" to interceptedUa,
+                "Accept" to "*/*",
+                "Referer" to "$mainUrl/"
+            ) + extraStreamHeaders)
+            candidates += "$mainUrl/" to (mapOf(
+                "User-Agent" to interceptedUa,
+                "Accept" to "*/*",
+                "Referer" to "$mainUrl/",
+                "Origin" to mainUrl
+            ) + extraStreamHeaders)
+        }
+
         if (interceptedHeaders.isNotEmpty()) {
             val fullMap = linkedMapOf<String, String>()
             interceptedHeaders.forEach { (k, v) ->
@@ -1364,57 +1628,75 @@ class VidNextProProvider : MainAPI() {
             fullMap["Sec-Fetch-Site"] = "cross-site"
             fullMap["Sec-Fetch-Mode"] = "cors"
             fullMap["Sec-Fetch-Dest"] = "empty"
+            fullMap.putAll(extraStreamHeaders)
             candidates += interceptedRef to fullMap
         }
         if (interceptedRef.isNotBlank() || interceptedOrigin.isNotBlank()) {
             val map = linkedMapOf("User-Agent" to interceptedUa, "Accept" to "*/*")
             if (interceptedRef.isNotBlank()) map["Referer"] = interceptedRef
             if (interceptedOrigin.isNotBlank()) map["Origin"] = interceptedOrigin
+            map.putAll(extraStreamHeaders)
             candidates += interceptedRef to map
         }
 
         capturedIframes.forEach { iframeUrl ->
             val iframeOrigin = Regex("https?://[^/]+").find(iframeUrl)?.value
             if (!iframeOrigin.isNullOrBlank()) {
-                candidates += "$iframeOrigin/" to mapOf(
+                candidates += "$iframeOrigin/" to (mapOf(
                     "User-Agent" to interceptedUa,
                     "Accept" to "*/*",
                     "Referer" to "$iframeOrigin/",
                     "Origin" to iframeOrigin
-                )
+                ) + extraStreamHeaders)
             }
         }
 
+        candidates += "$mainUrl/" to (mapOf(
+            "User-Agent" to interceptedUa,
+            "Accept" to "*/*",
+            "Referer" to "$mainUrl/",
+            "Origin" to mainUrl
+        ) + extraStreamHeaders)
         val streamOrigin = Regex("https?://[^/]+").find(streamUrl)?.value
         if (!streamOrigin.isNullOrBlank()) {
-            candidates += "$streamOrigin/" to mapOf(
+            candidates += "$streamOrigin/" to (mapOf(
                 "User-Agent" to interceptedUa,
                 "Accept" to "*/*",
                 "Referer" to "$streamOrigin/",
                 "Origin" to streamOrigin
-            )
+            ) + extraStreamHeaders)
         }
-        candidates += "" to mapOf("User-Agent" to interceptedUa, "Accept" to "*/*")
+        candidates += "" to (mapOf("User-Agent" to interceptedUa, "Accept" to "*/*") + extraStreamHeaders)
 
         val wvCookie = runCatching { CookieManager.getInstance().getCookie(streamUrl) }.getOrNull().orEmpty()
         if (wvCookie.isNotBlank()) {
             trace.appendLine("WebView Cookie for stream host: ${wvCookie.take(80)}")
         }
 
-        val isMp4 = streamUrl.contains(".mp4", ignoreCase = true)
+        val isMp4 = streamUrl.substringBefore('?').endsWith(".mp4", ignoreCase = true)
+        val preflightTimeout = if (streamUrl.contains(".mpd", true) ||
+            streamUrl.contains("nextclickcdn", true) ||
+            streamUrl.contains("dash-mpd", true)
+        ) 10L else 5L
         var lastCode = -1
-        for ((ref, hdrs) in candidates.distinctBy { it.first + "|" + it.second["Origin"].orEmpty() + "|" + it.second.containsKey("Sec-Fetch-Site") }) {
+        for ((ref, hdrs) in candidates.distinctBy {
+            it.first + "|" + it.second["Origin"].orEmpty() + "|" + it.second.containsKey("Sec-Fetch-Site") + "|" + it.second["Cookie"].orEmpty()
+        }) {
             val reqHdrs = linkedMapOf<String, String>()
             reqHdrs.putAll(hdrs)
             if (isMp4) reqHdrs["Range"] = "bytes=0-511"
-            if (wvCookie.isNotBlank()) reqHdrs["Cookie"] = wvCookie
+            val mergedCookie = listOfNotNull(
+                extraStreamHeaders["Cookie"]?.takeIf { it.isNotBlank() },
+                wvCookie.takeIf { it.isNotBlank() }
+            ).distinct().joinToString("; ")
+            if (mergedCookie.isNotBlank()) reqHdrs["Cookie"] = mergedCookie
             var errMsg = ""
             val res = try {
                 app.get(
                     url = streamUrl,
                     headers = reqHdrs,
-                    cookies = activeCookies,
-                    timeout = 5L
+                    cookies = if (reqHdrs.containsKey("Cookie")) emptyMap<String, String>() else activeCookies,
+                    timeout = preflightTimeout
                 )
             } catch (t: Throwable) {
                 errMsg = "${t.javaClass.simpleName}: ${t.message}"
@@ -1423,23 +1705,30 @@ class VidNextProProvider : MainAPI() {
             val code = res?.code ?: -1
             lastCode = code
             val srv = res?.headers?.get("server") ?: res?.headers?.get("Server") ?: ""
+            val ct = res?.headers?.get("content-type") ?: res?.headers?.get("Content-Type") ?: ""
             val errPart = if (errMsg.isNotBlank()) ", err=$errMsg" else ""
             trace.appendLine(
-                "Preflight [ref=${ref.ifBlank { "none" }} | org=${hdrs["Origin"].orEmpty()} | sec=${hdrs.containsKey("Sec-Fetch-Site")}] -> HTTP $code (srv=$srv$errPart)"
+                "Preflight [ref=${ref.ifBlank { "none" }} | org=${hdrs["Origin"].orEmpty()} | sec=${hdrs.containsKey("Sec-Fetch-Site")} | ck=${reqHdrs.containsKey("Cookie")}] -> HTTP $code (srv=$srv, ct=$ct$errPart)"
             )
             if (code in 200..299) {
-                val ct = res?.headers?.get("content-type") ?: res?.headers?.get("Content-Type") ?: ""
-                if (ct.contains("mpegurl", ignoreCase = true) ||
-                    (res != null && res.text.trimStart().startsWith("#EXTM3U"))
-                ) {
+                val bodyText = res?.text.orEmpty()
+                if (ct.contains("mpegurl", ignoreCase = true) || bodyText.trimStart().startsWith("#EXTM3U")) {
                     detectedHlsUrls.add(streamUrl)
+                } else if (streamUrl.contains(".mpd", true) ||
+                    ct.contains("dash", true) ||
+                    bodyText.contains("<MPD", ignoreCase = true)
+                ) {
+                    capturedMpdBodies?.put(streamUrl, bodyText)
+                    trace.appendLine("  MPD head (${bodyText.length}B): ${bodyText.take(450).replace("\n", " ")}")
                 }
-                return Triple(ref, if (wvCookie.isNotBlank()) hdrs + ("Cookie" to wvCookie) else hdrs, code)
-            } else if (res != null && res.text.isNotBlank() && lastCode == code) {
-                trace.appendLine("  403/Err body: ${res.text.take(200).replace("\n", " ")}")
+                val finalHdrs = if (mergedCookie.isNotBlank()) hdrs + ("Cookie" to mergedCookie) else hdrs
+                return Triple(ref, finalHdrs, code)
+            } else if (res != null && res.text.isNotBlank()) {
+                trace.appendLine("  Err body: ${res.text.take(200).replace("\n", " ")}")
             }
         }
         val fallbackHeaders = linkedMapOf("User-Agent" to interceptedUa, "Accept" to "*/*")
+        fallbackHeaders.putAll(extraStreamHeaders)
         if (interceptedOrigin.isNotBlank()) fallbackHeaders["Origin"] = interceptedOrigin
         val fallbackRef = interceptedRef.ifBlank {
             capturedIframes.firstOrNull()?.let { Regex("https?://[^/]+").find(it)?.value?.plus("/") } ?: "$mainUrl/"
