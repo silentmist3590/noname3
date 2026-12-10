@@ -275,6 +275,7 @@ class VidNextProProvider : MainAPI() {
         var emittedCount = 0
         var hasHttpFailure = false
         val capturedIframes = mutableListOf<String>()
+        val capturedResources = mutableListOf<String>()
         val interceptedHeaders = linkedMapOf<String, String>()
 
         return try {
@@ -332,13 +333,22 @@ class VidNextProProvider : MainAPI() {
                 trace.appendLine("Running WebViewResolver on: $embedUrl")
                 val resolver = WebViewResolver(
                     interceptUrl = Regex("\\.(m3u8|mp4|mpd)(\\?.*)?$", RegexOption.IGNORE_CASE),
-                    additionalUrls = listOf(Regex("vidnext|stream|cdn|hls|manifest|playlist|master", RegexOption.IGNORE_CASE)),
-                    userAgent = mediaUserAgent,
+                    additionalUrls = listOf(Regex("vidnext|stream|cdn|hls|manifest|playlist|master|api", RegexOption.IGNORE_CASE)),
+                    userAgent = null,
                     useOkhttp = false,
-                    script = "(function(){setTimeout(function(){var b=document.querySelector('video,.play,[class*=play],button');if(b)b.click();},600);return Array.from(document.querySelectorAll('iframe')).map(function(f){return f.src||f.getAttribute('data-src')||'';}).filter(Boolean).join('\\n');})();",
+                    script = "(function(){setTimeout(function(){var b=document.querySelector('video,.play,[class*=play],button');if(b)b.click();},600);var f=Array.from(document.querySelectorAll('iframe')).map(function(x){return 'IFRAME:'+(x.src||x.getAttribute('data-src')||'');});var r=(window.performance&&performance.getEntriesByType)?performance.getEntriesByType('resource').map(function(e){return 'RES:'+e.name;}):[];return f.concat(r).join('\\n');})();",
                     scriptCallback = { res ->
-                        res.lines().map { it.trim() }.filter { it.startsWith("http") }.forEach { frameUrl ->
-                            if (!capturedIframes.contains(frameUrl)) capturedIframes.add(frameUrl)
+                        res.lines().map { it.trim() }.forEach { line ->
+                            when {
+                                line.startsWith("IFRAME:http") -> {
+                                    val u = line.removePrefix("IFRAME:")
+                                    if (!capturedIframes.contains(u)) capturedIframes.add(u)
+                                }
+                                line.startsWith("RES:http") -> {
+                                    val u = line.removePrefix("RES:")
+                                    if (!capturedResources.contains(u)) capturedResources.add(u)
+                                }
+                            }
                         }
                     },
                     timeout = 20_000L
@@ -356,6 +366,7 @@ class VidNextProProvider : MainAPI() {
                 }
                 trace.appendLine("WebViewResolver URL: $sniffedUrl")
                 trace.appendLine("WebView captured iframes: ${capturedIframes.joinToString()}")
+                trace.appendLine("WebView resources (${capturedResources.size}): ${capturedResources.filter { !it.contains("palledanswer") && !it.contains("cloudflareinsights") }.take(10).joinToString()}")
                 trace.appendLine("WebView intercepted req headers: $interceptedHeaders")
                 if (sniffedUrl.isNotBlank() &&
                     sniffedUrl != embedUrl &&
@@ -460,6 +471,19 @@ class VidNextProProvider : MainAPI() {
             .firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value.orEmpty()
         val interceptedUa = interceptedHeaders.entries
             .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value ?: mediaUserAgent
+        if (interceptedHeaders.isNotEmpty()) {
+            val fullMap = linkedMapOf<String, String>()
+            interceptedHeaders.forEach { (k, v) ->
+                if (v.isNotBlank() && !k.equals("Accept", ignoreCase = true)) {
+                    fullMap[k] = v
+                }
+            }
+            fullMap["Accept"] = "*/*"
+            fullMap["Sec-Fetch-Site"] = "cross-site"
+            fullMap["Sec-Fetch-Mode"] = "cors"
+            fullMap["Sec-Fetch-Dest"] = "empty"
+            candidates += interceptedRef to fullMap
+        }
         if (interceptedRef.isNotBlank() || interceptedOrigin.isNotBlank()) {
             val map = linkedMapOf("User-Agent" to interceptedUa, "Accept" to "*/*")
             if (interceptedRef.isNotBlank()) map["Referer"] = interceptedRef
@@ -471,15 +495,9 @@ class VidNextProProvider : MainAPI() {
             val iframeOrigin = Regex("https?://[^/]+").find(iframeUrl)?.value
             if (!iframeOrigin.isNullOrBlank()) {
                 candidates += "$iframeOrigin/" to mapOf(
-                    "User-Agent" to mediaUserAgent,
+                    "User-Agent" to interceptedUa,
                     "Accept" to "*/*",
                     "Referer" to "$iframeOrigin/",
-                    "Origin" to iframeOrigin
-                )
-                candidates += iframeUrl to mapOf(
-                    "User-Agent" to mediaUserAgent,
-                    "Accept" to "*/*",
-                    "Referer" to iframeUrl,
                     "Origin" to iframeOrigin
                 )
             }
@@ -488,19 +506,13 @@ class VidNextProProvider : MainAPI() {
         val streamOrigin = Regex("https?://[^/]+").find(streamUrl)?.value
         if (!streamOrigin.isNullOrBlank()) {
             candidates += "$streamOrigin/" to mapOf(
-                "User-Agent" to mediaUserAgent,
+                "User-Agent" to interceptedUa,
                 "Accept" to "*/*",
                 "Referer" to "$streamOrigin/",
                 "Origin" to streamOrigin
             )
         }
-        candidates += "" to mapOf("User-Agent" to mediaUserAgent, "Accept" to "*/*")
-        candidates += "$mainUrl/" to mapOf(
-            "User-Agent" to mediaUserAgent,
-            "Accept" to "*/*",
-            "Referer" to "$mainUrl/",
-            "Origin" to mainUrl
-        )
+        candidates += "" to mapOf("User-Agent" to interceptedUa, "Accept" to "*/*")
 
         val wvCookie = runCatching { CookieManager.getInstance().getCookie(streamUrl) }.getOrNull().orEmpty()
         if (wvCookie.isNotBlank()) {
@@ -509,7 +521,7 @@ class VidNextProProvider : MainAPI() {
 
         val isMp4 = streamUrl.contains(".mp4", ignoreCase = true)
         var lastCode = -1
-        for ((ref, hdrs) in candidates.distinctBy { it.first + "|" + it.second["Origin"].orEmpty() }) {
+        for ((ref, hdrs) in candidates.distinctBy { it.first + "|" + it.second["Origin"].orEmpty() + "|" + it.second.containsKey("Sec-Fetch-Site") }) {
             val reqHdrs = buildMap {
                 putAll(hdrs)
                 if (isMp4) put("Range", "bytes=0-511")
@@ -519,20 +531,27 @@ class VidNextProProvider : MainAPI() {
                 app.get(
                     url = streamUrl,
                     headers = reqHdrs,
-                    cookies = activeCookies
+                    cookies = activeCookies,
+                    interceptor = cfKiller
                 )
             }
-            val code = probe.getOrNull()?.code ?: -1
+            val res = probe.getOrNull()
+            val code = res?.code ?: -1
             lastCode = code
-            trace.appendLine("Preflight [ref=${ref.ifBlank { "none" }} | org=${hdrs["Origin"].orEmpty()}] -> HTTP $code")
+            val srv = res?.headers?.get("server") ?: res?.headers?.get("Server") ?: ""
+            trace.appendLine("Preflight [ref=${ref.ifBlank { "none" }} | org=${hdrs["Origin"].orEmpty()} | sec=${hdrs.containsKey("Sec-Fetch-Site")}] -> HTTP $code (srv=$srv)")
             if (code in 200..299) {
                 return Triple(ref, if (wvCookie.isNotBlank()) hdrs + ("Cookie" to wvCookie) else hdrs, code)
+            } else if (res != null && res.text.isNotBlank()) {
+                trace.appendLine("  403/Err body: ${res.text.take(240).replace("\n", " ")}")
             }
         }
+        val fallbackHeaders = linkedMapOf("User-Agent" to interceptedUa, "Accept" to "*/*")
+        if (interceptedOrigin.isNotBlank()) fallbackHeaders["Origin"] = interceptedOrigin
         val fallbackRef = interceptedRef.ifBlank {
-            capturedIframes.firstOrNull()?.let { Regex("https?://[^/]+").find(it)?.value?.plus("/") } ?: embedUrl
+            capturedIframes.firstOrNull()?.let { Regex("https?://[^/]+").find(it)?.value?.plus("/") } ?: "$mainUrl/"
         }
-        return Triple(fallbackRef, mapOf("User-Agent" to interceptedUa, "Accept" to "*/*"), lastCode)
+        return Triple(fallbackRef, fallbackHeaders, lastCode)
     }
 
     private suspend fun emitM3u8WithQualities(
