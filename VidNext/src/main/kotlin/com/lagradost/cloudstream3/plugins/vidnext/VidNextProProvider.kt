@@ -608,7 +608,7 @@ class VidNextProProvider : MainAPI() {
 
     private val mediaUserAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
-    private val customCookies = mapOf(
+    private val customCookies = mapOf<String, String>(
         // Add non-empty cf_clearance or session cookies here
     )
 
