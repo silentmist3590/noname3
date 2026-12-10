@@ -189,7 +189,6 @@ private object WebViewStreamBridge {
 
                     pageLatch.await(6_500L, TimeUnit.MILLISECONDS)
 
-                    // Chờ thêm tối đa ~4.8s để player JS giải mã link và fallback nếu server 1 lỗi 403
                     var infoObj: JSONObject? = null
                     for (attempt in 0 until 8) {
                         Thread.sleep(600L)
@@ -1244,37 +1243,21 @@ class VidNextProProvider : MainAPI() {
             val detectedHlsUrls = linkedSetOf<String>()
             val capturedMpdBodies = linkedMapOf<String, String>()
 
-            fun probeAndClassify(
-                rawUrl: String,
-                baseLabel: String,
-                effectiveKey: String?
-            ) {
-                val expanded = expandDashBlobCandidate(rawUrl, trace)
-                for ((candUrl, tagSuffix, candExtraHdrs) in expanded) {
-                    val label = if (tagSuffix.isNotBlank()) "$baseLabel ($tagSuffix)" else baseLabel
-                    val res = resolveWorkingPlaybackHeaders(
-                        streamUrl = candUrl,
-                        embedUrl = embedUrl,
-                        capturedIframes = capturedIframes,
-                        interceptedHeaders = interceptedHeaders,
-                        playerKey = effectiveKey,
-                        extraStreamHeaders = candExtraHdrs,
-                        detectedHlsUrls = detectedHlsUrls,
-                        capturedMpdBodies = capturedMpdBodies,
-                        trace = trace
-                    )
-                    if (res.third in 200..299) {
-                        workingDirectCandidates += Triple(candUrl, label, res.first to res.second)
-                        break
-                    } else {
-                        failedCandidates += Triple(candUrl, label, res.first to res.second)
-                    }
-                }
-            }
-
             discoveredStreams.distinct().forEachIndexed { idx, streamUrl ->
                 val label = serverHints.getOrElse(idx) { "$name Server #${idx + 1}" }
-                probeAndClassify(streamUrl, label, playerKey)
+                probeAndClassifyStream(
+                    rawUrl = streamUrl,
+                    baseLabel = label,
+                    embedUrl = embedUrl,
+                    capturedIframes = capturedIframes,
+                    interceptedHeaders = interceptedHeaders,
+                    effectiveKey = playerKey,
+                    detectedHlsUrls = detectedHlsUrls,
+                    capturedMpdBodies = capturedMpdBodies,
+                    workingDirectCandidates = workingDirectCandidates,
+                    failedCandidates = failedCandidates,
+                    trace = trace
+                )
             }
 
             if (workingDirectCandidates.isEmpty()) {
@@ -1316,7 +1299,19 @@ class VidNextProProvider : MainAPI() {
                     extraStreamsFromBridge.forEachIndexed { idx, extraUrl ->
                         trace.appendLine("Extra stream from WebView/API: $extraUrl")
                         val label = "$name Mirror #${idx + 1}"
-                        probeAndClassify(extraUrl, label, effectiveKey)
+                        probeAndClassifyStream(
+                            rawUrl = extraUrl,
+                            baseLabel = label,
+                            embedUrl = embedUrl,
+                            capturedIframes = capturedIframes,
+                            interceptedHeaders = interceptedHeaders,
+                            effectiveKey = effectiveKey,
+                            detectedHlsUrls = detectedHlsUrls,
+                            capturedMpdBodies = capturedMpdBodies,
+                            workingDirectCandidates = workingDirectCandidates,
+                            failedCandidates = failedCandidates,
+                            trace = trace
+                        )
                     }
 
                     if (workingDirectCandidates.isEmpty()) {
@@ -1359,44 +1354,16 @@ class VidNextProProvider : MainAPI() {
                     val mpdBody = capturedMpdBodies[streamUrl].orEmpty()
                     val mpdPointsToDeadCdn = mpdBody.contains("nextclickcdn", ignoreCase = true)
                     val needsCookieProxy = mpdPointsToDeadCdn || cleanExtraHeaders.containsKey("Cookie")
-
-                    suspend fun emitDirectDash() {
-                        callback.invoke(
-                            newExtractorLink(
-                                source = label,
-                                name = "$label [DASH Direct]",
-                                url = streamUrl,
-                                type = ExtractorLinkType.DASH
-                            ) {
-                                this.referer = workingReferer
-                                this.headers = cleanExtraHeaders
-                                this.quality = Qualities.Unknown.value
-                            }
-                        )
-                        emittedCount++
-                    }
-
-                    suspend fun emitProxyDash() {
-                        val proxyMpdUrl = LocalHlsProxy.registerDashSession(streamUrl, workingHeaders)
-                        callback.invoke(
-                            newExtractorLink(
-                                source = "$label [Proxy]",
-                                name = "$label [DASH Proxy]",
-                                url = proxyMpdUrl,
-                                type = ExtractorLinkType.DASH
-                            ) {
-                                this.referer = ""
-                                this.quality = Qualities.Unknown.value
-                            }
-                        )
-                        emittedCount++
-                    }
-
                     if (needsCookieProxy) {
-                        emitProxyDash()
-                        if (!mpdPointsToDeadCdn) emitDirectDash()
+                        emitDashProxyLink(label, streamUrl, workingHeaders, callback)
+                        emittedCount++
+                        if (!mpdPointsToDeadCdn) {
+                            emitDashDirectLink(label, streamUrl, workingReferer, cleanExtraHeaders, callback)
+                            emittedCount++
+                        }
                     } else {
-                        emitDirectDash()
+                        emitDashDirectLink(label, streamUrl, workingReferer, cleanExtraHeaders, callback)
+                        emittedCount++
                     }
                 } else {
                     callback.invoke(
@@ -1516,6 +1483,83 @@ class VidNextProProvider : MainAPI() {
             trace.appendLine("Exception: ${t.message}")
             copyErrorToClipboard("loadLinks", t, trace.toString())
             throw ErrorLoadingException("VidNext LoadLinks failed: ${t.message}")
+        }
+    }
+
+    private suspend fun emitDashDirectLink(
+        label: String,
+        streamUrl: String,
+        workingReferer: String,
+        cleanExtraHeaders: Map<String, String>,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        callback.invoke(
+            newExtractorLink(
+                source = label,
+                name = "$label [DASH Direct]",
+                url = streamUrl,
+                type = ExtractorLinkType.DASH
+            ) {
+                this.referer = workingReferer
+                this.headers = cleanExtraHeaders
+                this.quality = Qualities.Unknown.value
+            }
+        )
+    }
+
+    private suspend fun emitDashProxyLink(
+        label: String,
+        streamUrl: String,
+        workingHeaders: Map<String, String>,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val proxyMpdUrl = LocalHlsProxy.registerDashSession(streamUrl, workingHeaders)
+        callback.invoke(
+            newExtractorLink(
+                source = "$label [Proxy]",
+                name = "$label [DASH Proxy]",
+                url = proxyMpdUrl,
+                type = ExtractorLinkType.DASH
+            ) {
+                this.referer = ""
+                this.quality = Qualities.Unknown.value
+            }
+        )
+    }
+
+    private suspend fun probeAndClassifyStream(
+        rawUrl: String,
+        baseLabel: String,
+        embedUrl: String,
+        capturedIframes: List<String>,
+        interceptedHeaders: Map<String, String>,
+        effectiveKey: String?,
+        detectedHlsUrls: MutableSet<String>,
+        capturedMpdBodies: MutableMap<String, String>,
+        workingDirectCandidates: MutableList<Triple<String, String, Pair<String, Map<String, String>>>>,
+        failedCandidates: MutableList<Triple<String, String, Pair<String, Map<String, String>>>>,
+        trace: StringBuilder
+    ) {
+        val expanded = expandDashBlobCandidate(rawUrl, trace)
+        for ((candUrl, tagSuffix, candExtraHdrs) in expanded) {
+            val label = if (tagSuffix.isNotBlank()) "$baseLabel ($tagSuffix)" else baseLabel
+            val res = resolveWorkingPlaybackHeaders(
+                streamUrl = candUrl,
+                embedUrl = embedUrl,
+                capturedIframes = capturedIframes,
+                interceptedHeaders = interceptedHeaders,
+                playerKey = effectiveKey,
+                extraStreamHeaders = candExtraHdrs,
+                detectedHlsUrls = detectedHlsUrls,
+                capturedMpdBodies = capturedMpdBodies,
+                trace = trace
+            )
+            if (res.third in 200..299) {
+                workingDirectCandidates += Triple(candUrl, label, res.first to res.second)
+                break
+            } else {
+                failedCandidates += Triple(candUrl, label, res.first to res.second)
+            }
         }
     }
 
