@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -18,8 +19,11 @@ import android.webkit.WebViewClient
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -29,6 +33,7 @@ import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Collections
@@ -50,7 +55,7 @@ class VidcoreProvider : MainAPI() {
     companion object {
         // Có thể dán sẵn API Key SubDL miễn phí (lấy tại https://subdl.com/panel/api)
         // Hoặc nhập trực tiếp trong mục Cài đặt Plugin (biểu tượng bánh răng) trên CloudStream
-        private const val DEFAULT_SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
+        private const val DEFAULT_SUBDL_API_KEY = ""
     }
 
     // User-Agent Chrome chuẩn
@@ -76,9 +81,12 @@ class VidcoreProvider : MainAPI() {
 
     private val imdbCache = ConcurrentHashMap<Int, String>()
 
-    // Chặn quảng cáo/popunder trên trang embed vidcore.org
+    // Chặn quảng cáo/popunder trên vidcore.org & player nhúng
     private val blockedWebViewDomains = listOf(
         "/ads/open-evasion.js", "/ads/bf/", "/ads/go.php", "/ads/tag.php",
+        "1xbet-official.wiki", "afders.org", "adsco.re", "antiadblocksystems.com",
+        "d3cod80thn7qnd.cloudfront.net", "kgkjwsubad.com", "ijysugjcq.com", "nzsmartfl.com",
+        "effectivecpmnetwork.com", "reavy",
         "benchform.org", "apiguinee.org", "static.nresystems.com",
         "anemonytahua.com", "yxnjqmjye2e7778pio1.rest", "3hxoppqji4etwm1r4.cfd",
         "secutorlunts.cfd", "googletagmanager.com", "google-analytics.com",
@@ -87,6 +95,15 @@ class VidcoreProvider : MainAPI() {
         "adsterra.com", "adcash.com", "rtmark.net", "histats.com",
         "acscdn.com", "disable-devtool"
     )
+
+    private val httpClient: OkHttpClient by lazy {
+        app.baseClient.newBuilder()
+            .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
 
     override val mainPage = mainPageOf(
         "/trending/movie/week" to "Trending Movies",
@@ -847,7 +864,7 @@ class VidcoreProvider : MainAPI() {
     }
 
     // =========================================================================
-    // WebView Sniffer chuyên biệt cho vidcore.org (?autoplay=true)
+    // WebView Sniffer chuyên biệt cho vidcore.org -> iframe #player (vidzen.fun)
     // =========================================================================
 
     private data class ProbeOutcome(
@@ -864,22 +881,91 @@ class VidcoreProvider : MainAPI() {
         val subs: List<String>
     )
 
-    private fun buildHeaderCandidates(capturedHeaders: Map<String, String>): List<Map<String, String>> {
-        val withCaptured = capturedHeaders.toMutableMap().apply {
-            put("User-Agent", ua)
-            if (!containsKey("Accept") && !containsKey("accept")) put("Accept", "*/*")
+    private fun extractOrigin(url: String): String =
+        Regex("""^(https?://[^/?#]+)""", RegexOption.IGNORE_CASE).find(url)?.groupValues?.get(1) ?: ""
+
+    private fun extractAttr(attrs: String, name: String): String? {
+        val m = Regex("""\b$name\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE).find(attrs)
+            ?: return null
+        return (m.groupValues[1].ifEmpty { m.groupValues[2] }).trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun unwrapVidcoreEmbedBlocking(embedUrl: String): String? {
+        return runCatching {
+            val req = Request.Builder()
+                .url(embedUrl)
+                .header("User-Agent", ua)
+                .header("Referer", "$mainUrl/")
+                .header("Accept", "text/html,application/xhtml+xml")
+                .build()
+            val html = httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use ""
+                resp.body?.string().orEmpty()
+            }
+            if (html.isBlank()) return@runCatching null
+
+            val iframeRegex = Regex("""<iframe\b([^>]+)>""", RegexOption.IGNORE_CASE)
+            var fallbackSrc: String? = null
+            for (m in iframeRegex.findAll(html)) {
+                val attrs = m.groupValues[1]
+                val rawSrc = extractAttr(attrs, "src") ?: continue
+                val absSrc = when {
+                    rawSrc.startsWith("http", ignoreCase = true) -> rawSrc
+                    rawSrc.startsWith("//") -> "https:$rawSrc"
+                    rawSrc.startsWith("/") -> "$mainUrl$rawSrc"
+                    else -> "$mainUrl/$rawSrc"
+                }
+                if (blockedWebViewDomains.any { absSrc.contains(it, ignoreCase = true) }) continue
+                val idAttr = extractAttr(attrs, "id")
+                if (idAttr.equals("player", ignoreCase = true)) {
+                    return@runCatching absSrc
+                }
+                if (fallbackSrc == null && !absSrc.contains("ads", ignoreCase = true)) {
+                    fallbackSrc = absSrc
+                }
+            }
+            fallbackSrc
+        }.getOrNull()
+    }
+
+    private fun buildHeaderCandidates(
+        capturedHeaders: Map<String, String>,
+        targetOrigin: String
+    ): List<Map<String, String>> {
+        val cleaned = LinkedHashMap<String, String>()
+        capturedHeaders.forEach { (k, v) ->
+            if (!k.equals("Host", ignoreCase = true) &&
+                !k.equals("Content-Length", ignoreCase = true) &&
+                v.isNotBlank()
+            ) {
+                cleaned[k] = v
+            }
         }
-        val withVidcore = withCaptured.toMutableMap().apply {
+        cleaned["User-Agent"] = ua
+        if (cleaned.keys.none { it.equals("Accept", ignoreCase = true) }) {
+            cleaned["Accept"] = "*/*"
+        }
+
+        val list = ArrayList<Map<String, String>>(4)
+        list.add(LinkedHashMap(cleaned))
+
+        if (targetOrigin.startsWith("http")) {
+            list.add(LinkedHashMap(cleaned).apply {
+                put("Referer", "$targetOrigin/")
+                put("Origin", targetOrigin)
+            })
+        }
+
+        list.add(LinkedHashMap(cleaned).apply {
             put("Referer", "$mainUrl/")
             put("Origin", mainUrl)
-        }
-        val noRef = withCaptured.toMutableMap().apply {
-            remove("Referer")
-            remove("referer")
-            remove("Origin")
-            remove("origin")
-        }
-        return listOf(withCaptured, withVidcore, noRef).distinct()
+        })
+
+        list.add(LinkedHashMap(cleaned).apply {
+            keys.removeAll { it.equals("Referer", ignoreCase = true) || it.equals("Origin", ignoreCase = true) }
+        })
+
+        return list.distinct()
     }
 
     private fun probeStreamBlocking(
@@ -890,75 +976,46 @@ class VidcoreProvider : MainAPI() {
         var lastCode = 0
 
         for (baseHdrs in headerCandidates) {
-            val probeHdrs = if (isMp4) baseHdrs + ("Range" to "bytes=0-1023") else baseHdrs
-            var conn: HttpURLConnection? = null
-            try {
-                var currentUrl = rawUrl
-                for (hop in 0..3) {
-                    conn?.disconnect()
-                    conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                        instanceFollowRedirects = false
-                        connectTimeout = 8_000
-                        readTimeout = 8_000
-                        requestMethod = "GET"
-                        probeHdrs.forEach { (k, v) -> setRequestProperty(k, v) }
-                    }
-                    val code = conn.responseCode
-                    lastCode = code
-                    if (code in 300..399) {
-                        val loc = conn.getHeaderField("Location")?.trim()
-                        if (!loc.isNullOrBlank()) {
-                            currentUrl = if (loc.startsWith("http", ignoreCase = true)) loc else URL(URL(currentUrl), loc).toString()
-                            continue
-                        }
-                    }
-                    break
-                }
+            val reqB = Request.Builder().url(rawUrl)
+            baseHdrs.forEach { (k, v) -> reqB.header(k, v) }
+            if (isMp4) reqB.header("Range", "bytes=0-1023")
 
-                val activeConn = conn ?: continue
-                if (lastCode !in 200..299) continue
+            val outcome = runCatching {
+                httpClient.newCall(reqB.build()).execute().use { resp ->
+                    lastCode = resp.code
+                    if (!resp.isSuccessful) return@use null
+                    val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                    val peekBytes = runCatching { resp.peekBody(2048).bytes() }.getOrNull() ?: ByteArray(0)
+                    val snippet = String(peekBytes, Charsets.UTF_8).trimStart()
 
-                val buf = ByteArray(2048)
-                val readLen = activeConn.inputStream.use { input ->
-                    var total = 0
-                    while (total < buf.size) {
-                        val n = input.read(buf, total, buf.size - total)
-                        if (n <= 0) break
-                        total += n
-                    }
-                    total
-                }
-                val snippet = String(buf, 0, readLen, Charsets.UTF_8).trimStart()
-
-                if (isMp4) {
-                    if (snippet.startsWith("<!doctype", ignoreCase = true) ||
-                        snippet.startsWith("<html", ignoreCase = true) ||
-                        snippet.startsWith("{")
-                    ) {
-                        continue
-                    }
-                    return ProbeOutcome(ExtractorLinkType.VIDEO, lastCode, baseHdrs)
-                } else {
-                    val detected = when {
-                        snippet.contains("#EXTM3U") -> ExtractorLinkType.M3U8
-                        snippet.contains("<MPD", ignoreCase = true) -> ExtractorLinkType.DASH
-                        snippet.startsWith("<!doctype", ignoreCase = true) ||
+                    if (isMp4) {
+                        if (snippet.startsWith("<!doctype", ignoreCase = true) ||
                             snippet.startsWith("<html", ignoreCase = true) ||
-                            snippet.startsWith("{") -> null
-                        rawUrl.contains(".mpd", ignoreCase = true) || rawUrl.contains("dash-mpd", ignoreCase = true) ->
-                            ExtractorLinkType.DASH
-                        rawUrl.contains(".m3u8", ignoreCase = true) ->
-                            ExtractorLinkType.M3U8
-                        else -> null
-                    }
-                    if (detected != null) {
-                        return ProbeOutcome(detected, lastCode, baseHdrs)
+                            snippet.startsWith("{")
+                        ) {
+                            return@use null
+                        }
+                        ProbeOutcome(ExtractorLinkType.VIDEO, lastCode, baseHdrs)
+                    } else {
+                        val detected = when {
+                            snippet.contains("#EXTM3U") || ct.contains("mpegurl") -> ExtractorLinkType.M3U8
+                            snippet.contains("<MPD", ignoreCase = true) || ct.contains("dash+xml") -> ExtractorLinkType.DASH
+                            snippet.startsWith("<!doctype", ignoreCase = true) ||
+                                snippet.startsWith("<html", ignoreCase = true) ||
+                                snippet.startsWith("{") -> null
+                            ct.startsWith("video/") -> ExtractorLinkType.VIDEO
+                            rawUrl.contains(".mpd", ignoreCase = true) || rawUrl.contains("dash-mpd", ignoreCase = true) ->
+                                ExtractorLinkType.DASH
+                            rawUrl.contains(".m3u8", ignoreCase = true) ->
+                                ExtractorLinkType.M3U8
+                            else -> null
+                        }
+                        detected?.let { ProbeOutcome(it, lastCode, baseHdrs) }
                     }
                 }
-            } catch (_: Exception) {
-            } finally {
-                try { conn?.disconnect() } catch (_: Exception) { }
-            }
+            }.getOrNull()
+
+            if (outcome != null) return outcome
         }
         return ProbeOutcome(null, lastCode, headerCandidates.firstOrNull() ?: emptyMap())
     }
@@ -966,8 +1023,10 @@ class VidcoreProvider : MainAPI() {
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun sniffVidcoreStream(
         pageUrl: String,
-        refererUrl: String,
-        seenRequests: MutableList<String>
+        refererUrl: String?,
+        seenRequests: MutableList<String>,
+        probeFailures: MutableList<String>,
+        timeoutMs: Long = 24_000L
     ): VerifiedSniffResult? {
         return suspendCoroutine { cont ->
             val handler = Handler(Looper.getMainLooper())
@@ -987,6 +1046,8 @@ class VidcoreProvider : MainAPI() {
                     val finished = AtomicBoolean(false)
                     val capturedSubs = Collections.synchronizedSet(LinkedHashSet<String>())
                     val probedUrls = Collections.synchronizedSet(HashSet<String>())
+                    val targetOrigin = extractOrigin(pageUrl).ifBlank { mainUrl }
+                    val targetHost = URI(pageUrl).host.orEmpty()
 
                     fun finish(res: VerifiedSniffResult?) {
                         if (!finished.compareAndSet(false, true)) return
@@ -1000,7 +1061,7 @@ class VidcoreProvider : MainAPI() {
                     }
 
                     val streamRegex = Regex(
-                        """\.(m3u8|mpd|mp4)(\?|$|#)|master\.txt|/playlist(\?|$)|/manifest(\?|$)|/dash-mpd(\?|$)""",
+                        """\.(m3u8|mpd|mp4)(\?|$|#)|master\.txt|/playlist(\?|$|/)|/manifest(\?|$|/)|/dash-mpd(\?|$)|/hls/|/m3u8|/proxy\?url=|mime=video""",
                         RegexOption.IGNORE_CASE
                     )
                     val segmentOrAssetRegex = Regex(
@@ -1008,6 +1069,47 @@ class VidcoreProvider : MainAPI() {
                         RegexOption.IGNORE_CASE
                     )
                     val subRegex = Regex("""\.(vtt|srt)(\?|$)""", RegexOption.IGNORE_CASE)
+
+                    fun triggerProbe(streamUrl: String, rawHeaders: Map<String, String>) {
+                        if (finished.get()) return
+                        val cleanUrl = streamUrl.trim()
+                        if (!cleanUrl.startsWith("http", ignoreCase = true)) return
+                        if (blockedWebViewDomains.any { cleanUrl.contains(it, ignoreCase = true) }) return
+                        if (!probedUrls.add(cleanUrl)) return
+
+                        val capturedHdrs = HashMap<String, String>()
+                        rawHeaders.forEach { (k, v) -> capturedHdrs[k] = v }
+                        val cookie = runCatching { CookieManager.getInstance().getCookie(cleanUrl) ?: "" }.getOrDefault("")
+                        if (cookie.isNotEmpty() && capturedHdrs.keys.none { it.equals("Cookie", ignoreCase = true) }) {
+                            capturedHdrs["Cookie"] = cookie
+                        }
+
+                        Thread {
+                            if (finished.get()) return@Thread
+                            val candidates = buildHeaderCandidates(capturedHdrs, targetOrigin)
+                            val outcome = probeStreamBlocking(cleanUrl, candidates)
+                            if (finished.get()) return@Thread
+
+                            val detectedType = outcome.linkType
+                            if (detectedType != null) {
+                                val subsSnapshot = synchronized(capturedSubs) { capturedSubs.toList() }
+                                val verified = VerifiedSniffResult(
+                                    url = cleanUrl,
+                                    linkType = detectedType,
+                                    statusCode = outcome.statusCode,
+                                    workingHeaders = outcome.workingHeaders,
+                                    subs = subsSnapshot
+                                )
+                                handler.post { finish(verified) }
+                            } else {
+                                synchronized(probeFailures) {
+                                    if (probeFailures.size < 10) {
+                                        probeFailures.add("HTTP ${outcome.statusCode} -> ${cleanUrl.take(120)}")
+                                    }
+                                }
+                            }
+                        }.apply { isDaemon = true }.start()
+                    }
 
                     CookieManager.getInstance().setAcceptCookie(true)
                     CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
@@ -1023,6 +1125,83 @@ class VidcoreProvider : MainAPI() {
                         mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     }
 
+                    val antiPopAndHookJs = """
+                        (function(){
+                            try {
+                                localStorage.setItem('shown_at', String(Date.now()));
+                                window.open = function(){ return {closed:false, focus:function(){}, close:function(){}, blur:function(){}}; };
+                            } catch(e){}
+                            try {
+                                document.querySelectorAll('iframe').forEach(function(el){
+                                    var s = (el.src || '').toLowerCase();
+                                    if (s.indexOf('1xbet') !== -1 || s.indexOf('adsco') !== -1 || el.id !== 'player' && s.indexOf('vidzen') === -1 && s.indexOf('cloudflare') === -1) {
+                                        if ((el.style && el.style.zIndex && parseInt(el.style.zIndex, 10) > 9999) || s.indexOf('ads') !== -1) {
+                                            el.remove();
+                                        }
+                                    }
+                                });
+                                document.querySelectorAll('a[target="_blank"]').forEach(function(el){
+                                    el.style.pointerEvents = 'none';
+                                    el.remove();
+                                });
+                            } catch(e){}
+                            if (!window.__vcHooked) {
+                                window.__vcHooked = true;
+                                var inspectText = function(txt) {
+                                    if (!txt || typeof txt !== 'string' || txt.length > 300000) return;
+                                    var m = txt.match(/https?:\/\/[^\s"'<>\\]+(?:\.m3u8|\.mpd|\.mp4|master\.txt)[^\s"'<>\\]*/gi);
+                                    if (m) {
+                                        for (var i = 0; i < m.length && i < 6; i++) {
+                                            console.log('VIDCORE_HOOK_STREAM:' + m[i].replace(/\\\//g, '/'));
+                                        }
+                                    }
+                                    var sm = txt.match(/https?:\/\/[^\s"'<>\\]+\.(?:vtt|srt)[^\s"'<>\\]*/gi);
+                                    if (sm) {
+                                        for (var j = 0; j < sm.length && j < 10; j++) {
+                                            console.log('VIDCORE_HOOK_SUB:' + sm[j].replace(/\\\//g, '/'));
+                                        }
+                                    }
+                                };
+                                var origFetch = window.fetch;
+                                if (origFetch) {
+                                    window.fetch = async function() {
+                                        var r = await origFetch.apply(this, arguments);
+                                        try { r.clone().text().then(inspectText).catch(function(){}); } catch(e){}
+                                        return r;
+                                    };
+                                }
+                                var origSend = XMLHttpRequest.prototype.send;
+                                XMLHttpRequest.prototype.send = function() {
+                                    this.addEventListener('load', function() {
+                                        try { inspectText(this.responseText); } catch(e){}
+                                    });
+                                    return origSend.apply(this, arguments);
+                                };
+                            }
+                            try {
+                                var sels = ['#bigPlay', '.jw-icon-display', '.jw-display-icon-container', '.jw-bigplay',
+                                    '.plyr__control--overlaid', '[data-plyr="play"]', '.vjs-big-play-button',
+                                    '.art-state', 'button[aria-label*="Play" i]', '[class*="play-btn" i]',
+                                    '[class*="playButton" i]', '.play-button', '#play-button'];
+                                for (var k = 0; k < sels.length; k++) {
+                                    var els = document.querySelectorAll(sels[k]);
+                                    for (var j = 0; j < els.length; j++) { try { els[j].click(); } catch(e){} }
+                                }
+                                var v = document.querySelector('video');
+                                if (v) {
+                                    if (v.currentSrc && v.currentSrc.indexOf('http') === 0) {
+                                        console.log('VIDCORE_HOOK_STREAM:' + v.currentSrc);
+                                    }
+                                    if (v.paused) {
+                                        v.muted = true;
+                                        var p = v.play();
+                                        if (p && p.catch) p.catch(function(){});
+                                    }
+                                }
+                            } catch(e){}
+                        })();
+                    """.trimIndent()
+
                     wv.webChromeClient = object : WebChromeClient() {
                         override fun onCreateWindow(
                             view: WebView?,
@@ -1030,37 +1209,35 @@ class VidcoreProvider : MainAPI() {
                             isUserGesture: Boolean,
                             resultMsg: android.os.Message?
                         ): Boolean = false
-                    }
 
-                    val antiPopAndPlayJs = """
-                        (function(){
-                            try {
-                                localStorage.setItem('shown_at', String(Date.now()));
-                                window.open = function(){ return {closed:false, focus:function(){}, close:function(){}, blur:function(){}}; };
-                            } catch(e){}
-                            try {
-                                document.querySelectorAll('a[target="_blank"]').forEach(function(el){
-                                    el.style.pointerEvents = 'none';
-                                    el.remove();
-                                });
-                            } catch(e){}
-                            try {
-                                var v = document.querySelector('video');
-                                if (v && v.paused) {
-                                    v.muted = true;
-                                    var p = v.play();
-                                    if (p && p.catch) p.catch(function(){});
+                        override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                            val msg = consoleMessage?.message() ?: return super.onConsoleMessage(consoleMessage)
+                            when {
+                                msg.startsWith("VIDCORE_HOOK_STREAM:") -> {
+                                    val su = msg.removePrefix("VIDCORE_HOOK_STREAM:").trim()
+                                    if (su.startsWith("http") && !segmentOrAssetRegex.containsMatchIn(su)) {
+                                        triggerProbe(su, mapOf("Referer" to "$targetOrigin/", "Origin" to targetOrigin))
+                                    }
+                                    return true
                                 }
-                            } catch(e){}
-                        })();
-                    """.trimIndent()
+                                msg.startsWith("VIDCORE_HOOK_SUB:") -> {
+                                    val subUrl = msg.removePrefix("VIDCORE_HOOK_SUB:").trim()
+                                    if (subUrl.startsWith("http") && !subUrl.contains("thumbnails.vtt", true)) {
+                                        capturedSubs.add(subUrl)
+                                    }
+                                    return true
+                                }
+                            }
+                            return super.onConsoleMessage(consoleMessage)
+                        }
+                    }
 
                     var taps = 0
                     fun tap() {
                         if (finished.get()) return
                         taps++
                         try {
-                            wv.evaluateJavascript(antiPopAndPlayJs, null)
+                            wv.evaluateJavascript(antiPopAndHookJs, null)
                             val t = SystemClock.uptimeMillis()
                             val d = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, w / 2f, h / 2f, 0)
                             val u = MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, w / 2f, h / 2f, 0)
@@ -1069,7 +1246,7 @@ class VidcoreProvider : MainAPI() {
                             d.recycle()
                             u.recycle()
                         } catch (_: Exception) { }
-                        if (taps < 20) handler.postDelayed({ tap() }, 1800)
+                        if (taps < 18) handler.postDelayed({ tap() }, 1_300)
                     }
 
                     wv.webViewClient = object : WebViewClient() {
@@ -1093,40 +1270,8 @@ class VidcoreProvider : MainAPI() {
                                 capturedSubs.add(u)
                             }
 
-                            if (streamRegex.containsMatchIn(u) &&
-                                !segmentOrAssetRegex.containsMatchIn(u) &&
-                                probedUrls.add(u)
-                            ) {
-                                val capturedHdrs = HashMap<String, String>()
-                                request.requestHeaders?.forEach { (k, v) -> capturedHdrs[k] = v }
-                                val cookie = runCatching { CookieManager.getInstance().getCookie(u) ?: "" }.getOrDefault("")
-                                if (cookie.isNotEmpty()) capturedHdrs["Cookie"] = cookie
-
-                                // Probe trên thread phụ để bỏ qua các link chết (403/404) mà không đóng WebView sớm
-                                Thread {
-                                    if (finished.get()) return@Thread
-                                    val candidates = buildHeaderCandidates(capturedHdrs)
-                                    val outcome = probeStreamBlocking(u, candidates)
-                                    if (finished.get()) return@Thread
-
-                                    val detectedType = outcome.linkType
-                                    if (detectedType != null) {
-                                        val subsSnapshot = synchronized(capturedSubs) { capturedSubs.toList() }
-                                        val verified = VerifiedSniffResult(
-                                            url = u,
-                                            linkType = detectedType,
-                                            statusCode = outcome.statusCode,
-                                            workingHeaders = outcome.workingHeaders,
-                                            subs = subsSnapshot
-                                        )
-                                        handler.post { finish(verified) }
-                                    } else {
-                                        ClipboardLogger.logAndCopy(
-                                            "Skip Dead",
-                                            "HTTP ${outcome.statusCode} -> ${u.take(120)}"
-                                        )
-                                    }
-                                }.apply { isDaemon = true }.start()
+                            if (streamRegex.containsMatchIn(u) && !segmentOrAssetRegex.containsMatchIn(u)) {
+                                triggerProbe(u, request.requestHeaders ?: emptyMap())
                             }
                             return null
                         }
@@ -1137,25 +1282,29 @@ class VidcoreProvider : MainAPI() {
                         ): Boolean {
                             val u = request?.url?.toString() ?: return false
                             if (blockedWebViewDomains.any { u.contains(it, ignoreCase = true) }) {
-                                if (seenRequests.size < 100) seenRequests.add("BLOCKED AD NAV: ${u.take(150)}")
                                 return true
                             }
                             if (request.isForMainFrame) {
                                 val allowMain = u.contains("vidcore.org", ignoreCase = true) ||
+                                    u.contains("vidzen.fun", ignoreCase = true) ||
+                                    (targetHost.isNotBlank() && u.contains(targetHost, ignoreCase = true)) ||
                                     u.contains("challenges.cloudflare.com", ignoreCase = true)
-                                if (!allowMain && seenRequests.size < 100) {
-                                    seenRequests.add("BLOCKED TOP NAV: ${u.take(150)}")
-                                }
                                 return !allowMain
                             }
                             return false
                         }
 
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                            try {
+                                wv.evaluateJavascript(antiPopAndHookJs, null)
+                            } catch (_: Exception) { }
+                        }
+
                         override fun onPageFinished(view: WebView?, url: String?) {
                             try {
-                                wv.evaluateJavascript(antiPopAndPlayJs, null)
+                                wv.evaluateJavascript(antiPopAndHookJs, null)
                             } catch (_: Exception) { }
-                            handler.postDelayed({ tap() }, 2500)
+                            handler.postDelayed({ tap() }, 900)
                         }
                     }
 
@@ -1169,8 +1318,12 @@ class VidcoreProvider : MainAPI() {
                         act?.addContentView(wv, ViewGroup.LayoutParams(w, h))
                     } catch (_: Exception) { }
 
-                    handler.postDelayed({ finish(null) }, 40_000L)
-                    wv.loadUrl(pageUrl, mapOf("Referer" to refererUrl))
+                    handler.postDelayed({ finish(null) }, timeoutMs)
+                    if (!refererUrl.isNullOrBlank()) {
+                        wv.loadUrl(pageUrl, mapOf("Referer" to refererUrl))
+                    } else {
+                        wv.loadUrl(pageUrl)
+                    }
                 } catch (e: Exception) {
                     ClipboardLogger.logAndCopy("Sniff Exception", e.stackTraceToString().take(800))
                     cont.resume(null)
@@ -1180,7 +1333,7 @@ class VidcoreProvider : MainAPI() {
     }
 
     // =========================================================================
-    // loadLinks (Chỉ lấy luồng từ vidcore.org)
+    // loadLinks (Chỉ lấy luồng từ vidcore.org -> player nhúng)
     // =========================================================================
 
     override suspend fun loadLinks(
@@ -1211,7 +1364,7 @@ class VidcoreProvider : MainAPI() {
         var subCount = fetchSubtitleList(ref, imdbId, subtitleCallback)
         val seenSubUrls = HashSet<String>()
 
-        // 2. Chỉ bắt link video từ https://vidcore.org/embed/...?autoplay=true
+        // 2. Bóc tách iframe #player (vd: vidzen.fun) để tránh lớp quảng cáo/overlay của vidcore.org
         val embedUrl = if (ref.type == "tv") {
             val s = ref.season ?: 1
             val e = ref.episode ?: 1
@@ -1220,16 +1373,30 @@ class VidcoreProvider : MainAPI() {
             "$mainUrl/embed/movie/${ref.tmdbId}?autoplay=true"
         }
 
+        val innerPlayerUrl = unwrapVidcoreEmbedBlocking(embedUrl)
+
         var emittedLinks = 0
         try {
-            ClipboardLogger.logAndCopy("Vidcore", "Sniff: $embedUrl")
             val seenReqs = mutableListOf<String>()
-            val sniffed = sniffVidcoreStream(embedUrl, "$mainUrl/", seenReqs)
+            val probeFailures = mutableListOf<String>()
+            var sniffed: VerifiedSniffResult? = null
+
+            if (!innerPlayerUrl.isNullOrBlank()) {
+                ClipboardLogger.logAndCopy("Vidcore", "Sniff player trực tiếp: $innerPlayerUrl")
+                sniffed = sniffVidcoreStream(innerPlayerUrl, null, seenReqs, probeFailures, timeoutMs = 24_000L)
+            }
 
             if (sniffed == null) {
+                ClipboardLogger.logAndCopy("Vidcore", "Sniff embed: $embedUrl")
+                sniffed = sniffVidcoreStream(embedUrl, "$mainUrl/", seenReqs, probeFailures, timeoutMs = 22_000L)
+            }
+
+            if (sniffed == null) {
+                val sampleReqs = seenReqs.distinct().take(10).joinToString("\n")
+                val failInfo = if (probeFailures.isNotEmpty()) "\nProbe dead:\n${probeFailures.joinToString("\n")}" else ""
                 ClipboardLogger.logAndCopy(
                     "Miss",
-                    "Không tìm thấy luồng sống từ vidcore.org (${seenReqs.size} reqs)"
+                    "Không tìm thấy luồng sống từ vidcore.org (${seenReqs.size} reqs)$failInfo\nSample:\n$sampleReqs"
                 )
             } else {
                 for (subUrl in sniffed.subs) {
@@ -1257,23 +1424,45 @@ class VidcoreProvider : MainAPI() {
                     ?: sniffed.workingHeaders["referer"]
                     ?: ""
 
-                callback.invoke(
-                    newExtractorLink(
-                        source = this.name,
-                        name = "Vidcore • Auto ($formatLabel)",
-                        url = finalUrl,
-                        type = detectedType
-                    ) {
-                        this.referer = usedReferer
-                        this.quality = Qualities.P1080.value
-                        this.headers = sniffed.workingHeaders
+                if (detectedType == ExtractorLinkType.M3U8) {
+                    val m3u8Links = try {
+                        M3u8Helper.generateM3u8(
+                            source = this.name,
+                            streamUrl = finalUrl,
+                            referer = usedReferer,
+                            headers = sniffed.workingHeaders
+                        )
+                    } catch (_: Exception) {
+                        emptyList()
                     }
-                )
+                    if (m3u8Links.size > 1 || (m3u8Links.size == 1 && m3u8Links[0].quality != Qualities.Unknown.value)) {
+                        m3u8Links.forEach { link ->
+                            callback.invoke(link)
+                            emittedLinks++
+                        }
+                    }
+                }
+
+                if (emittedLinks == 0) {
+                    callback.invoke(
+                        newExtractorLink(
+                            source = this.name,
+                            name = "Vidcore • Auto ($formatLabel)",
+                            url = finalUrl,
+                            type = detectedType
+                        ) {
+                            this.referer = usedReferer
+                            this.quality = Qualities.P1080.value
+                            this.headers = sniffed.workingHeaders
+                        }
+                    )
+                    emittedLinks++
+                }
+
                 ClipboardLogger.logAndCopy(
-                    "Live (Auto)",
-                    "HTTP ${sniffed.statusCode} ($formatLabel) -> ${finalUrl.take(120)}"
+                    "Live",
+                    "HTTP ${sniffed.statusCode} ($formatLabel x$emittedLinks) -> ${finalUrl.take(120)}"
                 )
-                emittedLinks++
             }
         } catch (e: Exception) {
             if (e is java.util.concurrent.CancellationException) throw e
