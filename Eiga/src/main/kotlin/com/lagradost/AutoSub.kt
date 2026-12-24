@@ -489,6 +489,9 @@ object AutoSub {
         return (r.language ?: "unknown").lowercase() to out
     }
 
+    // Chap nhan nhieu kieu phan cach ma model hay tra ve: "1|", "1.", "1:", "1-", "1)"
+    private val TRANSLATE_LINE_RE = Regex("""^\s*(\d+)\s*[|.:)\-]\s*(.*)$""")
+
     private suspend fun translate(lines: List<String>, srcLang: String, target: String): List<String>? {
         val out = ArrayList<String>()
         for (batch in lines.chunked(40)) {
@@ -496,25 +499,53 @@ object AutoSub {
                 "They are dialogue from a film; translate faithfully and naturally, keep each line short. " +
                 "Reply with ONLY the lines in the format N|translation, same numbers, one per line, no commentary.\n\n" +
                 batch.mapIndexed { i, s -> "${i + 1}|$s" }.joinToString("\n")
-            var resp: String? = null
+
+            // Thu toi da 3 model khac nhau (khong chi retry cung 1 model) neu ket qua
+            // khong parse duoc, de 1 model tra sai dinh dang khong lam hong ca video.
+            var map: Map<Int, String>? = null
             for (attempt in 0 until 3) {
-                val model = pickModel() ?: return null
+                val model = pickModel()
+                if (model == null) {
+                    ClipboardLogger.log("AutoSub", "dich: het model kha dung, dung lai batch nay")
+                    break
+                }
                 val json = mapOf(
                     "model" to model, "temperature" to 0.2,
                     "messages" to listOf(mapOf("role" to "user", "content" to prompt))
                 ).toJson()
-                resp = groqPost("https://api.groq.com/openai/v1/chat/completions", json.toRequestBody("application/json".toMediaType()))
-                if (resp != null) break
+                val resp = groqPost(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    json.toRequestBody("application/json".toMediaType())
+                )
+                if (resp == null) {
+                    llmFailed.add(model); llmModel = null
+                    continue
+                }
+                val content = try {
+                    parseJson<ChatResp>(resp).choices?.firstOrNull()?.message?.content
+                } catch (t: Throwable) {
+                    ClipboardLogger.log("AutoSub", "dich: parse JSON loi: $t"); null
+                }
+                val parsed = HashMap<Int, String>()
+                content?.lines()?.forEach { l ->
+                    val m = TRANSLATE_LINE_RE.find(l)
+                    if (m != null) m.groupValues[1].toIntOrNull()?.let { n -> parsed[n] = m.groupValues[2].trim() }
+                }
+                if (parsed.size >= (batch.size * 0.5).toInt().coerceAtLeast(1)) {
+                    map = parsed
+                    break
+                }
+                ClipboardLogger.log("AutoSub", "dich: model $model tra sai dinh dang (${parsed.size}/${batch.size} dong), thu model khac")
                 llmFailed.add(model); llmModel = null
             }
-            if (resp == null) return null
-            val content = try { parseJson<ChatResp>(resp).choices?.firstOrNull()?.message?.content } catch (_: Throwable) { null }
-            val map = HashMap<Int, String>()
-            content?.lines()?.forEach { l ->
-                val m = Regex("""^\s*(\d+)\s*\|\s*(.*)$""").find(l)
-                if (m != null) map[m.groupValues[1].toInt()] = m.groupValues[2].trim()
+            // Khong parse duoc sau khi thu nhieu model: giu nguyen text goc cho batch nay
+            // va DI TIEP, thay vi huy toan bo qua trinh dich cho ca video.
+            if (map == null) {
+                ClipboardLogger.log("AutoSub", "dich: bo qua batch (giu nguyen ${batch.size} dong goc)")
+                out.addAll(batch)
+                delay(1000)
+                continue
             }
-            if (map.isEmpty()) return null
             for ((i, s) in batch.withIndex()) out.add((map[i + 1] ?: s).replace('\n', ' '))
             delay(2500)
         }
