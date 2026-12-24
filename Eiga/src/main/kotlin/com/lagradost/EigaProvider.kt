@@ -187,7 +187,13 @@ class EigaProvider : MainAPI() {
         var found = false
         var firstUrl: String? = null
         var onlineSubs = 0
-        val subCb: (SubtitleFile) -> Unit = { s -> onlineSubs++; subtitleCallback(s) }
+        var viSubFound = false
+        val viRegex = Regex("vietnam|viet|^vi$", RegexOption.IGNORE_CASE)
+        val subCb: (SubtitleFile) -> Unit = { s ->
+            onlineSubs++
+            if (viRegex.containsMatchIn(s.lang)) viSubFound = true
+            subtitleCallback(s)
+        }
         try {
             val d = parseJson<LinkData>(data)
             val ref = "$mainUrl/"
@@ -247,7 +253,7 @@ class EigaProvider : MainAPI() {
             try {
                 val ctx = AutoSub.appContext ?: com.lagradost.cloudstream3.CommonActivity.activity?.applicationContext
                 val fu = firstUrl
-                ClipboardLogger.log("AutoSub", "ctx=${ctx != null} url=${fu != null} onlineSubs=$onlineSubs groq=${AutoSub.enabled()}")
+                ClipboardLogger.log("AutoSub", "ctx=${ctx != null} url=${fu != null} onlineSubs=$onlineSubs viSub=$viSubFound groq=${AutoSub.enabled()}")
                 if (ctx != null && fu != null) {
                     val key = (d.slug + if (d.series) "_s${d.season}e${d.episode}" else "")
                         .replace(Regex("[^A-Za-z0-9_-]"), "_")
@@ -255,8 +261,11 @@ class EigaProvider : MainAPI() {
                         val u = LocalSubServer.publish("${key}_$code.srt", bytes)
                         subtitleCallback(SubtitleFile(label, u))
                     }
+                    // Chi bo qua AI khi DA co phu de VIET NAM online; phu de ngon ngu khac
+                    // (vd. chi co tieng Anh) khong duoc tinh la "da co sub", vi muc tieu
+                    // chinh la luon co it nhat 1 sub Viet.
                     if (!AutoSub.isDone(ctx, key) &&
-                        (AutoSub.ALWAYS_GENERATE || AutoSub.wasStarted(ctx, key) || onlineSubs == 0)
+                        (AutoSub.ALWAYS_GENERATE || AutoSub.wasStarted(ctx, key) || !viSubFound)
                     ) {
                         AutoSub.start(ctx, key, d.title, fu, mapOf("User-Agent" to ua, "Referer" to ref))
                     }
