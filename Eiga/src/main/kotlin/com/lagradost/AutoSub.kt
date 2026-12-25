@@ -24,6 +24,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody
@@ -160,10 +161,13 @@ object AutoSub {
         for ((ci, chunk) in chunks.withIndex()) {
             val tsv = File(d, "c$ci.tsv")
             if (!tsv.exists()) {
-                val audio = downloadAudio(chunk, headers)
-                if (audio == null) { ClipboardLogger.log("AutoSub", "chunk $ci: khong tach duoc audio"); ClipboardLogger.copy(false); return }
-                val wav = decodeToWav16k(audio.first, audio.second, d)
-                if (wav == null) { ClipboardLogger.log("AutoSub", "chunk $ci: giai ma audio loi"); ClipboardLogger.copy(false); return }
+                ClipboardLogger.log("AutoSub", "chunk $ci: dang tai audio (${chunk.size} segment)")
+                val audio = withTimeoutOrNull(6 * 60_000L) { downloadAudio(chunk, headers) }
+                if (audio == null) { ClipboardLogger.log("AutoSub", "chunk $ci: khong tach duoc audio (het thoi gian hoac loi tai)"); ClipboardLogger.copy(false); return }
+                ClipboardLogger.log("AutoSub", "chunk $ci: tai audio xong (${audio.first.size} byte), dang giai ma")
+                val wav = withTimeoutOrNull(3 * 60_000L) { decodeToWav16k(audio.first, audio.second, d) }
+                if (wav == null) { ClipboardLogger.log("AutoSub", "chunk $ci: giai ma audio loi/het thoi gian"); ClipboardLogger.copy(false); return }
+                ClipboardLogger.log("AutoSub", "chunk $ci: giai ma xong, dang goi Groq Whisper")
                 val tr = transcribe(wav)
                 if (tr == null) { ClipboardLogger.log("AutoSub", "chunk $ci: Whisper loi"); ClipboardLogger.copy(false); return }
                 val sb = StringBuilder("#lang\t${tr.first}\n")
@@ -289,11 +293,15 @@ object AutoSub {
     /** Tai segment theo lo, chi giu phan audio. Tra ve (bytes ADTS/MP3, duoi file). */
     private suspend fun downloadAudio(chunk: List<Seg>, headers: Map<String, String>): Pair<ByteArray, String>? {
         val all = ByteArrayOutputStream(); var ext = "aac"
-        for (batch in chunk.chunked(4)) {
+        val batches = chunk.chunked(4)
+        for ((bi, batch) in batches.withIndex()) {
             val res = coroutineScope {
                 batch.map { s -> async { fetchAudio(s.url, headers) } }.awaitAll()
             }
             for (r in res) { if (r != null) { all.write(r.first); ext = r.second } }
+            if (bi % 5 == 0 || bi == batches.lastIndex) {
+                ClipboardLogger.log("AutoSub", "  tai audio: batch ${bi + 1}/${batches.size}, da nhan ${all.size()} byte")
+            }
         }
         return if (all.size() > 1000) all.toByteArray() to ext else null
     }
