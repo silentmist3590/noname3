@@ -113,6 +113,14 @@ object AutoSub {
         if (!enabled()) { ClipboardLogger.log("AutoSub", "chua co GROQ_API_KEY"); return }
         if (!running.add(key)) { ClipboardLogger.log("AutoSub", "$key dang chay"); return }
         ClipboardLogger.log("AutoSub", "bat dau $key")
+        // Tu dong copy log vao clipboard moi 20s trong khi job con chay, de khong
+        // phai tu bam copy nhieu lan de xem tien trinh (tai audio / Whisper / dich).
+        val ticker = scope.launch {
+            while (running.contains(key)) {
+                delay(20_000L)
+                if (running.contains(key)) ClipboardLogger.copy(toast = false)
+            }
+        }
         scope.launch {
             try {
                 File(dir(ctx, key), "started").writeText("1")
@@ -121,6 +129,7 @@ object AutoSub {
                 ClipboardLogger.log("AutoSub", "loi: $t")
             } finally {
                 running.remove(key)
+                ticker.cancel()
                 ClipboardLogger.copy()
             }
         }
