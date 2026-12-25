@@ -83,11 +83,17 @@ object SubtitleFetcher {
             val fid = a.files?.firstOrNull()?.fileId ?: continue
             try {
                 val body = mapOf("file_id" to fid, "sub_format" to "srt").toJson()
-                val dl = app.post(
+                val dlRes = app.post(
                     "https://api.opensubtitles.com/api/v1/download", headers = headers,
                     requestBody = body.toRequestBody("application/json".toMediaTypeOrNull())
-                ).text
-                val link = parseJson<OsDl>(dl).link ?: continue
+                )
+                // OpenSubtitles doi khi tra 503/429 HTML (qua tai / het quota free tier).
+                // Kiem tra code truoc khi parse JSON de tranh exception rac log.
+                if (dlRes.code !in 200..299) {
+                    ClipboardLogger.log("Subs", "OpenSubs download: HTTP ${dlRes.code} (qua tai/het quota), bo qua ngon ngu $lang")
+                    continue
+                }
+                val link = parseJson<OsDl>(dlRes.text).link ?: continue
                 cb(SubtitleFile(langName(lang) + " (OpenSubtitles)", link))
             } catch (t: Throwable) { ClipboardLogger.log("Subs", "OpenSubs download loi: $t") }
         }
