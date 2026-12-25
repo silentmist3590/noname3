@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.library")
     kotlin("android")
@@ -18,7 +20,7 @@ cloudstream {
 // Khong bao gio hard-code key that vao file .kt se bi push len git nua.
 fun secret(name: String): String {
     System.getenv(name)?.let { if (it.isNotBlank()) return it }
-    val localProps = java.util.Properties()
+    val localProps = Properties()
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { localProps.load(it) }
     return localProps.getProperty(name, "")
