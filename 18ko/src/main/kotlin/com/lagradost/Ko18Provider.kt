@@ -324,15 +324,15 @@ class Ko18Provider : MainAPI() {
                 }
             }
 
-            // Phụ đề song song OpenSubtitles (2 VI + 1 EN) + SubDL (2 VI + 1 EN)
-            withTimeoutOrNull(9_000L) {
+            // Phụ đề song song: OpenSubtitles + SubDL + Wyzie + SubtitleCat (tự dịch sang Tiếng Việt nếu chỉ có sub ngoại ngữ)
+            withTimeoutOrNull(22_000L) {
                 SubtitleFetcher.fetch(
                     SubtitleFetcher.Query(d.imdb, d.tmdb, d.title, d.year, d.season, d.episode, d.series),
                     subCb
                 )
             }
 
-            // Phụ đề AI đã tạo (lưu sẵn) + tự tạo bằng Groq Whisper & LLM nếu chưa có phụ đề nào
+            // Phụ đề AI đã lưu + chỉ chạy nhận dạng âm thanh -> dịch Tiếng Việt khi tất cả các nguồn đều không có phụ đề
             try {
                 val ctx = AutoSub.appContext ?: CommonActivity.activity?.applicationContext
                 val fu = firstUrl
