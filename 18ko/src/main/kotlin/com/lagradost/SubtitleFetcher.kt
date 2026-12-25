@@ -40,7 +40,7 @@ object SubtitleFetcher {
     const val OPENSUBTITLES_API_KEY = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6"
     const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
     const val WYZIE_API_KEY = "wyzie-nqcqvfbyn1usfhn97uzkidw4rzqmvxwh"
-    private const val TMDB_API_KEY = ""
+    private const val TMDB_API_KEY = "c3d997893bf55c01f39f821b53781547"
 
     private const val OS_UA = "18ko v1"
     private const val BROWSER_UA =
