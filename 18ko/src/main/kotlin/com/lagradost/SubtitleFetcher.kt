@@ -47,6 +47,11 @@ object SubtitleFetcher {
     private const val TARGET_OS_EN = 1
     private const val TARGET_SD_VI = 2
     private const val TARGET_SD_EN = 1
+    const val WYZIE_API_KEY = "wyzie-nqcqvfbyn1usfhn97uzkidw4rzqmvxwh"
+    private const val TARGET_WZ_VI = 2
+    private const val TARGET_WZ_EN = 1
+    private const val TARGET_SC_VI = 2
+    private const val TARGET_SC_EN = 1
 
     private val subSeq = AtomicInteger(0)
     private val tmdbHosts = listOf(
@@ -89,12 +94,12 @@ object SubtitleFetcher {
     )
 
     suspend fun fetch(q: Query, cb: (SubtitleFile) -> Unit) = withContext(Dispatchers.IO) {
-        val pool: ExecutorService = Executors.newFixedThreadPool(4)
+        val pool: ExecutorService = Executors.newFixedThreadPool(6)
         try {
             val resolved = resolveMeta(q)
             ClipboardLogger.log(
                 "Subs",
-                "Tìm song song 2 VI + 1 EN (OpenSubs & SubDL) | imdb=${resolved.imdbId ?: "-"} tmdb=${resolved.tmdbId ?: "-"} title=${resolved.title ?: q.title}"
+                "Tìm song song (OpenSubs + SubDL + Wyzie + SubCat) | imdb=${resolved.imdbId ?: "-"} tmdb=${resolved.tmdbId ?: "-"} title=${resolved.title ?: q.title}"
             )
             val fOsVi = pool.submit(Callable<List<SubCandidate>> {
                 fromOpenSubtitlesQuota(resolved, q.season, q.episode, q.isSeries, "vi", "vie", TARGET_OS_VI)
@@ -105,25 +110,60 @@ object SubtitleFetcher {
             val fSd = pool.submit(Callable<List<SubCandidate>> {
                 fromSubDlQuota(resolved, q.season, q.episode, q.isSeries)
             })
+            val fWz = pool.submit(Callable<List<SubCandidate>> {
+                fromWyzieQuota(resolved, q.season, q.episode, q.isSeries)
+            })
+            val fSc = pool.submit(Callable<List<SubCandidate>> {
+                fromSubtitleCatQuota(resolved, q.season, q.episode, q.isSeries)
+            })
 
-            val merged = ArrayList<SubCandidate>(8)
-            val deadline = System.currentTimeMillis() + 8_500L
-            for (f: Future<List<SubCandidate>> in listOf(fOsVi, fOsEn, fSd)) {
+            val merged = ArrayList<SubCandidate>(14)
+            val deadline = System.currentTimeMillis() + 9_500L
+            for (f: Future<List<SubCandidate>> in listOf(fOsVi, fOsEn, fSd, fWz, fSc)) {
                 val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(350L)
                 val part = runCatching { f.get(rem, TimeUnit.MILLISECONDS) }.getOrNull() ?: emptyList()
                 merged.addAll(part)
             }
 
-            val seen = HashSet<String>()
-            merged
+            val dedup = merged
                 .distinctBy { it.url }
                 .sortedWith(compareBy<SubCandidate> { if (it.langCode == "vi") 0 else 1 }.thenByDescending { it.score })
-                .forEach { c ->
-                    if (seen.add(c.url)) {
-                        cb(SubtitleFile(c.label, c.url))
+
+            val hasVi = dedup.any { it.langCode == "vi" }
+            val seen = HashSet<String>()
+
+            // Nếu chưa có phụ đề Tiếng Việt nhưng có phụ đề Anh/ngoại ngữ -> tự dịch miễn phí sang Tiếng Việt
+            if (!hasVi && dedup.isNotEmpty()) {
+                val src = dedup.first()
+                try {
+                    val srcBytes = httpGetBytes(src.url, mapOf("User-Agent" to BROWSER_UA))
+                    if (srcBytes != null && srcBytes.isNotEmpty()) {
+                        val srcText = decodeTextBytes(srcBytes)
+                        if (looksLikeSubtitle(srcText)) {
+                            val viText = AutoSub.translateSrtToVi(srcText, src.langCode)
+                            if (looksLikeSubtitle(viText)) {
+                                val hostedVi = LocalSubServer.publish(
+                                    "auto_vi_${subSeq.incrementAndGet()}.srt",
+                                    viText.toByteArray(Charsets.UTF_8)
+                                )
+                                if (seen.add(hostedVi)) {
+                                    cb(SubtitleFile("Tiếng Việt [Tự dịch]", hostedVi))
+                                    ClipboardLogger.log("Subs", "Đã tự dịch sang Tiếng Việt từ: ${src.label}")
+                                }
+                            }
+                        }
                     }
+                } catch (t: Throwable) {
+                    ClipboardLogger.log("Subs", "Tự dịch SRT lỗi: ${t.message}")
                 }
-            ClipboardLogger.log("Subs", "Tổng phụ đề online tìm được: ${seen.size}")
+            }
+
+            dedup.forEach { c ->
+                if (seen.add(c.url)) {
+                    cb(SubtitleFile(c.label, c.url))
+                }
+            }
+            ClipboardLogger.log("Subs", "Tổng phụ đề online trả về: ${seen.size} (hasViOriginal=$hasVi)")
         } catch (t: Throwable) {
             ClipboardLogger.log("Subs", "Lỗi tìm phụ đề: ${t.message}")
         } finally {
@@ -637,5 +677,129 @@ object SubtitleFetcher {
             s == "en" || s == "eng" || s.contains("english") -> "en"
             else -> s
         }
+    }
+    private fun fromWyzieQuota(
+        meta: ResolvedMeta,
+        season: Int?,
+        episode: Int?,
+        isSeries: Boolean
+    ): List<SubCandidate> {
+        val out = ArrayList<SubCandidate>()
+        val apiKey = WYZIE_API_KEY.trim()
+        if (apiKey.isBlank() || apiKey.startsWith("YOUR_")) return out
+        val id = meta.imdbId?.takeIf { it.startsWith("tt") } ?: meta.tmdbId ?: return out
+
+        val targets = listOf("vi" to TARGET_WZ_VI, "en" to TARGET_WZ_EN)
+        for ((lang, quota) in targets) {
+            val params = StringBuilder("id=$id&language=$lang&key=${URLEncoder.encode(apiKey, "UTF-8")}")
+            if (isSeries && season != null && episode != null) {
+                params.append("&season=$season&episode=$episode")
+            }
+            val body = httpGetText(
+                "https://sub.wyzie.io/search?$params",
+                mapOf("User-Agent" to BROWSER_UA, "Accept" to "application/json")
+            ) ?: continue
+            val arr = runCatching { JSONArray(body) }.getOrNull() ?: continue
+
+            var count = 0
+            for (i in 0 until arr.length()) {
+                if (count >= quota) break
+                val o = arr.optJSONObject(i) ?: continue
+                val rawUrl = o.optString("url").trim()
+                if (!rawUrl.startsWith("http")) continue
+                val bytes = httpGetBytes(rawUrl, mapOf("User-Agent" to BROWSER_UA)) ?: continue
+                val text = decodeTextBytes(bytes)
+                if (!looksLikeSubtitle(text)) continue
+                val ext = detectExt(text, o.optString("format").ifBlank { rawUrl })
+                val hosted = LocalSubServer.publish(
+                    "wz_${lang}_${subSeq.incrementAndGet()}.$ext",
+                    text.toByteArray(Charsets.UTF_8)
+                )
+                count++
+                val label = if (lang == "vi") "Tiếng Việt #$count [Wyzie]" else "English #$count [Wyzie]"
+                out.add(SubCandidate(lang, label, hosted, if (lang == "vi") 155 - count else 100 - count))
+            }
+        }
+        ClipboardLogger.log("Subs", "Wyzie trả ${out.size} phụ đề")
+        return out
+    }
+
+    private fun fromSubtitleCatQuota(
+        meta: ResolvedMeta,
+        season: Int?,
+        episode: Int?,
+        isSeries: Boolean
+    ): List<SubCandidate> {
+        val out = ArrayList<SubCandidate>()
+        val title = meta.title?.trim().orEmpty()
+        if (title.isBlank()) return out
+
+        val queries = LinkedHashSet<String>()
+        if (isSeries && season != null && episode != null) {
+            queries.add("$title S%02dE%02d".format(season, episode))
+        } else if (meta.year != null) {
+            queries.add("$title ${meta.year}")
+        }
+        queries.add(title)
+
+        val detailPaths = LinkedHashSet<String>()
+        val pageLinkRx = Regex("""href="(subs/[^"]+\.html)"""", RegexOption.IGNORE_CASE)
+        for (q in queries) {
+            if (detailPaths.size >= 3) break
+            val searchUrl = "https://www.subtitlecat.com/index.php?search=${URLEncoder.encode(q, "UTF-8")}"
+            val html = httpGetText(searchUrl, mapOf("User-Agent" to BROWSER_UA)) ?: continue
+            for (m in pageLinkRx.findAll(html)) {
+                val p = m.groupValues[1]
+                detailPaths.add(if (p.startsWith("http")) p else "https://www.subtitlecat.com/$p")
+                if (detailPaths.size >= 3) break
+            }
+        }
+
+        var viCount = 0
+        var enCount = 0
+        val dlViRx = Regex("""(?:id="download_vi"[^>]*href="([^"]+)"|href="([^"]+-vi\.srt)")""", RegexOption.IGNORE_CASE)
+        val dlEnRx = Regex("""(?:id="download_en"[^>]*href="([^"]+)"|href="([^"]+-en\.srt)")""", RegexOption.IGNORE_CASE)
+
+        fun tryHost(pathOrUrl: String, lang: String, idx: Int): Boolean {
+            val full = when {
+                pathOrUrl.startsWith("http") -> pathOrUrl
+                pathOrUrl.startsWith("/") -> "https://www.subtitlecat.com$pathOrUrl"
+                else -> "https://www.subtitlecat.com/$pathOrUrl"
+            }
+            val bytes = httpGetBytes(
+                full,
+                mapOf("User-Agent" to BROWSER_UA, "Referer" to "https://www.subtitlecat.com/")
+            ) ?: return false
+            val text = decodeTextBytes(bytes)
+            if (!looksLikeSubtitle(text)) return false
+            val ext = detectExt(text, full)
+            val hosted = LocalSubServer.publish(
+                "sc_${lang}_${subSeq.incrementAndGet()}.$ext",
+                text.toByteArray(Charsets.UTF_8)
+            )
+            val label = if (lang == "vi") "Tiếng Việt #$idx [SubCat]" else "English #$idx [SubCat]"
+            out.add(SubCandidate(lang, label, hosted, if (lang == "vi") 138 - idx else 88 - idx))
+            return true
+        }
+
+        for (page in detailPaths) {
+            if (viCount >= TARGET_SC_VI && enCount >= TARGET_SC_EN) break
+            val html = httpGetText(
+                page,
+                mapOf("User-Agent" to BROWSER_UA, "Referer" to "https://www.subtitlecat.com/")
+            ) ?: continue
+            if (viCount < TARGET_SC_VI) {
+                val m = dlViRx.find(html)
+                val href = m?.groupValues?.get(1)?.ifBlank { m.groupValues[2] }.orEmpty()
+                if (href.isNotBlank() && tryHost(href, "vi", viCount + 1)) viCount++
+            }
+            if (enCount < TARGET_SC_EN) {
+                val m = dlEnRx.find(html)
+                val href = m?.groupValues?.get(1)?.ifBlank { m.groupValues[2] }.orEmpty()
+                if (href.isNotBlank() && tryHost(href, "en", enCount + 1)) enCount++
+            }
+        }
+        ClipboardLogger.log("Subs", "SubtitleCat trả ${out.size} phụ đề (vi=$viCount en=$enCount)")
+        return out
     }
 }
