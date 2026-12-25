@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.cloudstream3.mvvm.logError
+import com.lagradost.eiga.BuildConfig
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayInputStream
@@ -13,11 +14,12 @@ import java.util.zip.ZipInputStream
 
 /**
  * Phu de tu OpenSubtitles (REST) va SubDL.
- * Dien API key vao 2 hang so duoi day; de nguyen "YOUR_..." thi nguon do bi bo qua.
+ * Key lay tu BuildConfig (dien boi build.gradle.kts tu bien moi truong / local.properties),
+ * KHONG con hard-code trong file nay de tranh bi GitHub/Groq quet va thu hoi.
  */
 object SubtitleFetcher {
-    const val OPENSUBTITLES_API_KEY = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6"
-    const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
+    val OPENSUBTITLES_API_KEY: String get() = BuildConfig.OPENSUBTITLES_API_KEY
+    val SUBDL_API_KEY: String get() = BuildConfig.SUBDL_API_KEY
     private const val OS_UA = "Eiga v1"
     // ma ngon ngu OpenSubtitles / SubDL
     private const val LANGS = "en,vi,ja,zh-CN,ko"
@@ -59,7 +61,7 @@ object SubtitleFetcher {
     }
 
     private suspend fun fromOpenSubs(q: Query, cb: (SubtitleFile) -> Unit) {
-        if (OPENSUBTITLES_API_KEY.startsWith("YOUR_")) { ClipboardLogger.log("Subs", "OpenSubs: chua co key"); return }
+        if (OPENSUBTITLES_API_KEY.isBlank() || OPENSUBTITLES_API_KEY.startsWith("YOUR_")) { ClipboardLogger.log("Subs", "OpenSubs: chua co key"); return }
         val params = StringBuilder("languages=$LANGS&order_by=download_count")
         val imdb = digits(q.imdbId)
         if (imdb.isNotEmpty()) params.append("&imdb_id=$imdb")
@@ -92,7 +94,7 @@ object SubtitleFetcher {
     }
 
     private suspend fun fromSubDl(q: Query, cb: (SubtitleFile) -> Unit) {
-        if (SUBDL_API_KEY.startsWith("YOUR_")) { ClipboardLogger.log("Subs", "SubDL: chua co key"); return }
+        if (SUBDL_API_KEY.isBlank() || SUBDL_API_KEY.startsWith("YOUR_")) { ClipboardLogger.log("Subs", "SubDL: chua co key"); return }
         val params = StringBuilder("api_key=$SUBDL_API_KEY&languages=$SUBDL_LANGS&subs_per_page=15")
         params.append(if (q.isSeries) "&type=tv" else "&type=movie")
         if (!q.imdbId.isNullOrBlank()) params.append("&imdb_id=${q.imdbId}")
