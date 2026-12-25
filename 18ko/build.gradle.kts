@@ -2,7 +2,7 @@ cloudstream {
     description = "18ko (18korean.net) provider with OpenSubtitles / SubDL and AutoSub AI subtitles"
     authors = listOf("silentmist3590")
     status = 1
-    version = 2
+    version = 3
     tvTypes = listOf("Movie", "TvSeries")
     requiresResources = false
     language = "en"
