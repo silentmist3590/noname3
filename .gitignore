@@ -1,0 +1,11 @@
+# Khong commit key/secret cuc bo
+local.properties
+
+# Build output chuan cua Android/Gradle
+*.iml
+.gradle/
+build/
+.idea/
+*.apk
+*.cs3
+local.properties
