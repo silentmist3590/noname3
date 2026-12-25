@@ -8,9 +8,20 @@ cloudstream {
     language = "en"
     description = "Pinku Eiga (pinkueiga.net) + phu de OpenSubtitles / SubDL"
     authors = listOf("silentmist3590")
-    version = 8
+    version = 9
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
+}
+
+// Doc key tu bien moi truong (CI/GitHub Actions Secrets) truoc, roi den
+// local.properties o thu muc goc repo (file nay KHONG duoc commit).
+// Khong bao gio hard-code key that vao file .kt se bi push len git nua.
+fun secret(name: String): String {
+    System.getenv(name)?.let { if (it.isNotBlank()) return it }
+    val localProps = java.util.Properties()
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { localProps.load(it) }
+    return localProps.getProperty(name, "")
 }
 
 android {
@@ -18,6 +29,12 @@ android {
     compileSdk = 35
     defaultConfig {
         minSdk = 21
+        buildConfigField("String", "GROQ_API_KEY", "\"${secret("GROQ_API_KEY")}\"")
+        buildConfigField("String", "OPENSUBTITLES_API_KEY", "\"${secret("OPENSUBTITLES_API_KEY")}\"")
+        buildConfigField("String", "SUBDL_API_KEY", "\"${secret("SUBDL_API_KEY")}\"")
+    }
+    buildFeatures {
+        buildConfig = true
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
