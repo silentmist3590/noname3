@@ -15,6 +15,7 @@ import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
+import com.lagradost.eiga.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,8 +38,11 @@ import java.util.concurrent.ConcurrentHashMap
  * File luu o bo nho app (de lan sau dung lai) va trong thu muc Download/Eiga (de ban upload len OpenSubtitles/SubDL).
  */
 object AutoSub {
-    /** Dan Groq API key vao day (dung dua key len repo cong khai, Groq se tu thu hoi). */
-    const val GROQ_API_KEY = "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"
+    /**
+     * Key lay tu BuildConfig (duoc build.gradle.kts dien vao tu bien moi truong hoac
+     * local.properties, KHONG nam trong file .kt nay nua). Neu rong -> coi nhu chua co key.
+     */
+    val GROQ_API_KEY: String get() = BuildConfig.GROQ_API_KEY
     /** true = luon tao phu de AI, ke ca khi OpenSubtitles/SubDL da co. */
     const val ALWAYS_GENERATE = false
 
@@ -76,7 +80,7 @@ object AutoSub {
 
     @Volatile var appContext: Context? = null
 
-    fun enabled() = !GROQ_API_KEY.startsWith("YOUR_")
+    fun enabled() = GROQ_API_KEY.isNotBlank() && !GROQ_API_KEY.startsWith("YOUR_")
 
     private fun dir(ctx: Context, key: String): File {
         val d = File(ctx.filesDir, "eiga_subs/$key").apply { mkdirs() }
