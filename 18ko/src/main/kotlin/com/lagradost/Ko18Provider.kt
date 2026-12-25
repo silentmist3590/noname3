@@ -165,9 +165,10 @@ class Ko18Provider : MainAPI() {
             val poster = abs(doc.selectFirst("meta[property=og:image]")?.attr("content"))
             val plot = doc.selectFirst("#tab-overview p:not(.ob-tagline)")?.text()?.ifBlank { null }
                 ?: doc.selectFirst("#tab-overview p")?.text()
-            val imdb = Regex("""imdb\.com/title/(tt\d+)""").find(doc.html())?.groupValues?.get(1)
+            val mainHtml = doc.clone().apply { select("#related, footer, nav").remove() }.html()
+            val imdb = Regex("""imdb\.com/title/(tt\d+)""").find(mainHtml)?.groupValues?.get(1)
                 ?: Regex("""imdb\.com/title/(tt\d+)""").find(watch.html())?.groupValues?.get(1)
-            val tmdb = Regex("""themoviedb\.org/(?:movie|tv)/(\d+)""").find(doc.html())?.groupValues?.get(1)
+            val tmdb = Regex("""themoviedb\.org/(?:movie|tv)/(\d+)""").find(mainHtml)?.groupValues?.get(1)
                 ?: Regex("""themoviedb\.org/(?:movie|tv)/(\d+)""").find(watch.html())?.groupValues?.get(1)
             val recs = doc.select("#related a.card").mapNotNull { it.toCard() }
 
