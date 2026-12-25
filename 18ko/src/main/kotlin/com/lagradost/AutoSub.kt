@@ -77,8 +77,8 @@ object AutoSub {
         }
     }
 
-    private const val CHUNK_SECONDS = 480.0
-    private val TARGETS = listOf("vi" to "Vietnamese", "en" to "English")
+    private const val CHUNK_SECONDS = 240.0
+    private val TARGETS = listOf("vi" to "Vietnamese")
 
     private val running = ConcurrentHashMap.newKeySet<String>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -563,43 +563,134 @@ object AutoSub {
         return (r.language ?: "unknown").lowercase() to out
     }
 
+    private fun toIsoLang(raw: String): String {
+        val s = raw.trim().lowercase()
+        return when {
+            s == "vi" || s.startsWith("viet") -> "vi"
+            s == "en" || s.startsWith("eng") -> "en"
+            s == "ko" || s.startsWith("kor") -> "ko"
+            s == "ja" || s.startsWith("jpn") || s.startsWith("jap") -> "ja"
+            s == "zh" || s.startsWith("chi") || s.startsWith("zho") -> "zh-CN"
+            s == "unknown" || s.isBlank() -> "auto"
+            else -> s.take(2)
+        }
+    }
+
+    private suspend fun translateWithGtx(lines: List<String>, srcIso: String, tgtIso: String): List<String>? {
+        if (lines.isEmpty()) return emptyList()
+        val cleaned = lines.map { it.replace(Regex("""\s+"""), " ").trim() }
+        val payload = cleaned.joinToString("\n")
+        return try {
+            val form = "q=" + java.net.URLEncoder.encode(payload, "UTF-8")
+            val r = app.post(
+                "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$srcIso&tl=$tgtIso&dt=t",
+                headers = mapOf(
+                    "User-Agent" to "Mozilla/5.0",
+                    "Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8"
+                ),
+                requestBody = form.toRequestBody("application/x-www-form-urlencoded; charset=UTF-8".toMediaType()),
+                timeout = 25
+            )
+            if (r.code !in 200..299) return null
+            val root = org.json.JSONArray(r.text)
+            val segs = root.optJSONArray(0) ?: return null
+            val sb = StringBuilder()
+            for (i in 0 until segs.length()) {
+                sb.append(segs.optJSONArray(i)?.optString(0).orEmpty())
+            }
+            val split = sb.toString().split('\n').map { it.trim() }
+            if (split.size == cleaned.size) {
+                split.mapIndexed { idx, s -> s.ifBlank { cleaned[idx] } }
+            } else {
+                null
+            }
+        } catch (t: Throwable) {
+            ClipboardLogger.log("AutoSub", "GTX loi: ${t.message}")
+            null
+        }
+    }
+
+    private suspend fun translateWithMyMemory(text: String, srcIso: String, tgtIso: String): String? {
+        val clean = text.trim()
+        if (clean.isBlank()) return ""
+        val sl = if (srcIso == "auto") "en" else srcIso
+        return try {
+            val url = "https://api.mymemory.translated.net/get?q=" +
+                java.net.URLEncoder.encode(clean, "UTF-8") +
+                "&langpair=" + java.net.URLEncoder.encode("$sl|$tgtIso", "UTF-8")
+            val r = app.get(url, headers = mapOf("User-Agent" to "Mozilla/5.0"), timeout = 15)
+            if (r.code !in 200..299) return null
+            val tr = org.json.JSONObject(r.text)
+                .optJSONObject("responseData")
+                ?.optString("translatedText")
+                .orEmpty()
+                .trim()
+            if (tr.isNotBlank() && !tr.contains("MYMEMORY WARNING", true)) tr else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private suspend fun translate(lines: List<String>, srcLang: String, target: String): List<String>? {
-        val out = ArrayList<String>()
-        for (batch in lines.chunked(40)) {
-            val prompt = "Translate these numbered subtitle lines from $srcLang to $target. " +
-                "They are dialogue from a film; translate faithfully and naturally, keep each line short. " +
-                "Reply with ONLY the lines in the format N|translation, same numbers, one per line, no commentary.\n\n" +
-                batch.mapIndexed { i, s -> "${i + 1}|$s" }.joinToString("\n")
-            var resp: String? = null
-            for (attempt in 0 until 3) {
-                val model = pickModel() ?: return null
-                val json = groqMapper.writeValueAsString(
-                    mapOf(
-                        "model" to model,
-                        "temperature" to 0.2,
-                        "messages" to listOf(mapOf("role" to "user", "content" to prompt))
-                    )
-                )
-                resp = groqPost(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    json.toRequestBody("application/json".toMediaType())
-                )
-                if (resp != null) break
-                llmFailed.add(model)
-                llmModel = null
+        if (lines.isEmpty()) return emptyList()
+        val srcIso = toIsoLang(srcLang)
+        val tgtIso = toIsoLang(target)
+        if (srcIso != "auto" && srcIso == tgtIso) return lines
+
+        val out = ArrayList<String>(lines.size)
+        for (batch in lines.chunked(25)) {
+            val gtxBatch = translateWithGtx(batch, srcIso, tgtIso)
+            if (gtxBatch != null) {
+                out.addAll(gtxBatch)
+                delay(250)
+                continue
             }
-            if (resp == null) return null
-            val content = try { groqMapper.readValue(resp, ChatResp::class.java).choices?.firstOrNull()?.message?.content } catch (_: Throwable) { null }
-            val map = HashMap<Int, String>()
-            content?.lines()?.forEach { l ->
-                val m = Regex("""^\s*(\d+)\s*\|\s*(.*)$""").find(l)
-                if (m != null) map[m.groupValues[1].toInt()] = m.groupValues[2].trim()
+            for (line in batch) {
+                val single = translateWithGtx(listOf(line), srcIso, tgtIso)?.firstOrNull()
+                    ?: translateWithMyMemory(line, srcIso, tgtIso)
+                    ?: line
+                out.add(single)
+                delay(120)
             }
-            if (map.isEmpty()) return null
-            for ((i, s) in batch.withIndex()) out.add((map[i + 1] ?: s).replace('\n', ' '))
-            delay(2500)
         }
         return out
+    }
+
+    /** Dịch nhanh nội dung SRT/VTT ngoại ngữ sang Tiếng Việt (không cần Groq key hay máy tính). */
+    suspend fun translateSrtToVi(srtText: String, srcLang: String = "auto"): String {
+        val cleaned = srtText.replace("\r\n", "\n").removePrefix("WEBVTT").trim()
+        val blocks = cleaned.split(Regex("""\n{2,}"""))
+        val indices = ArrayList<Int>()
+        val rawTexts = ArrayList<String>()
+        val parsed = blocks.map { it.lines().toMutableList() }
+
+        for ((bi, lines) in parsed.withIndex()) {
+            val timeIdx = lines.indexOfFirst { it.contains("-->") }
+            if (timeIdx == -1 || timeIdx + 1 >= lines.size) continue
+            val text = lines.subList(timeIdx + 1, lines.size)
+                .joinToString(" ")
+                .replace(Regex("""<[^>]+>"""), "")
+                .trim()
+            if (text.isBlank()) continue
+            indices.add(bi)
+            rawTexts.add(text)
+        }
+        if (rawTexts.isEmpty()) return srtText
+
+        val translated = translate(rawTexts, srcLang, "vi") ?: return srtText
+        for ((i, bi) in indices.withIndex()) {
+            val lines = parsed[bi]
+            val timeIdx = lines.indexOfFirst { it.contains("-->") }
+            if (timeIdx == -1) continue
+            val timeLine = lines[timeIdx].replace(Regex("""(\d{2}:\d{2}:\d{2})\.(\d{3})"""), "$1,$2")
+            val kept = ArrayList<String>()
+            kept.add((i + 1).toString())
+            kept.add(timeLine)
+            kept.add(translated.getOrNull(i) ?: rawTexts[i])
+            lines.clear()
+            lines.addAll(kept)
+        }
+        return indices.joinToString("\n\n") { bi -> parsed[bi].joinToString("\n") }
     }
 
     // ---------- Lưu ra Download/18ko ----------
