@@ -38,7 +38,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object AutoSub {
     /** Dán Groq API key vào đây (nếu đẩy repo công khai, Groq có thể tự thu hồi key). */
-    const val GROQ_API_KEY = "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"
+    val GROQ_API_KEY: String get() = BuildConfig.GROQ_API_KEY
     /** true = luôn tạo phụ đề AI, kể cả khi OpenSubtitles/SubDL đã có. */
     const val ALWAYS_GENERATE = false
 
@@ -53,7 +53,97 @@ object AutoSub {
     )
     private val llmFailed = HashSet<String>()
     @Volatile private var llmModel: String? = null
+    private val TRANSLATE_LINE_RE = Regex("""^\s*(\d+)\s*[|.:)\-]\s*(.*)$""")
 
+    private suspend fun translateWithGroqLlm(lines: List<String>, srcLang: String, target: String): List<String>? {
+        if (!enabled() || lines.isEmpty()) return null
+        val out = ArrayList<String>(lines.size)
+        for (batch in lines.chunked(40)) {
+            val prompt = "Translate these numbered subtitle lines from $srcLang to $target. " +
+                "They are dialogue from a film; translate faithfully and naturally, keep each line short. " +
+                "Reply with ONLY the lines in the format N|translation, same numbers, one per line, no commentary.\n\n" +
+                batch.mapIndexed { i, s -> "${i + 1}|$s" }.joinToString("\n")
+            var resp: String? = null
+            for (attempt in 0 until 2) {
+                val model = pickModel() ?: return null
+                val json = groqMapper.writeValueAsString(
+                    mapOf(
+                        "model" to model,
+                        "temperature" to 0.2,
+                        "messages" to listOf(mapOf("role" to "user", "content" to prompt))
+                    )
+                )
+                resp = groqPost(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    json.toRequestBody("application/json".toMediaType())
+                )
+                if (resp != null) break
+                llmFailed.add(model)
+                llmModel = null
+            }
+            if (resp == null) return null
+            val content = try {
+                groqMapper.readValue(resp, ChatResp::class.java).choices?.firstOrNull()?.message?.content
+            } catch (_: Throwable) { null }
+            val map = HashMap<Int, String>()
+            content?.lines()?.forEach { l ->
+                val m = TRANSLATE_LINE_RE.find(l)
+                if (m != null) map[m.groupValues[1].toInt()] = m.groupValues[2].trim()
+            }
+            if (map.isEmpty()) return null
+            for ((i, s) in batch.withIndex()) out.add((map[i + 1] ?: s).replace('\n', ' '))
+            delay(1200)
+        }
+        return out
+    }
+
+    /** Dịch file SRT/VTT ngoại ngữ (ko/ja/zh/...) sang Tiếng Việt: ưu tiên Groq LLM (giống Eiga), lỗi/401 tự fallback GTX/MyMemory. */
+    suspend fun translateSrtWithGroqToVi(srtText: String, srcLang: String = "auto"): String {
+        val cleaned = srtText.replace("\r\n", "\n").removePrefix("WEBVTT").trim()
+        val blocks = cleaned.split(Regex("""\n{2,}"""))
+        val indices = ArrayList<Int>()
+        val rawTexts = ArrayList<String>()
+        val parsed = blocks.map { it.lines().toMutableList() }
+
+        for ((bi, lines) in parsed.withIndex()) {
+            val timeIdx = lines.indexOfFirst { it.contains("-->") }
+            if (timeIdx == -1 || timeIdx + 1 >= lines.size) continue
+            val text = lines.subList(timeIdx + 1, lines.size)
+                .joinToString(" ")
+                .replace(Regex("""<[^>]+>"""), "")
+                .trim()
+            if (text.isBlank()) continue
+            indices.add(bi)
+            rawTexts.add(text)
+        }
+        if (rawTexts.isEmpty()) return srtText
+
+        val srcName = when (toIsoLang(srcLang)) {
+            "ko" -> "Korean"
+            "ja" -> "Japanese"
+            "zh-CN" -> "Chinese"
+            "en" -> "English"
+            else -> srcLang
+        }
+
+        val translated = translateWithGroqLlm(rawTexts, srcName, "Vietnamese")
+            ?: translate(rawTexts, srcLang, "vi")
+            ?: return srtText
+
+        for ((i, bi) in indices.withIndex()) {
+            val lines = parsed[bi]
+            val timeIdx = lines.indexOfFirst { it.contains("-->") }
+            if (timeIdx == -1) continue
+            val timeLine = lines[timeIdx].replace(Regex("""(\d{2}:\d{2}:\d{2})\.(\d{3})"""), "$1,$2")
+            val kept = ArrayList<String>()
+            kept.add((i + 1).toString())
+            kept.add(timeLine)
+            kept.add(translated.getOrNull(i) ?: rawTexts[i])
+            lines.clear()
+            lines.addAll(kept)
+        }
+        return indices.joinToString("\n\n") { bi -> parsed[bi].joinToString("\n") }
+    }
     /** Hỏi Groq xem tài khoản có model chat nào, chọn model phù hợp nhất. */
     private suspend fun pickModel(): String? {
         llmModel?.let { return it }
