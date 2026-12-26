@@ -15,6 +15,7 @@ import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.app
+import com.lagradost.ko18.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -51,20 +52,23 @@ object AutoSub {
         "meta-llama/llama-4-scout-17b-16e-instruct",
         "llama-3.1-8b-instant"
     )
-    private val llmFailed = HashSet<String>()
+   private val llmFailed = HashSet<String>()
     @Volatile private var llmModel: String? = null
+    @Volatile private var groqKeyInvalid: Boolean = false
     private val TRANSLATE_LINE_RE = Regex("""^\s*(\d+)\s*[|.:)\-]\s*(.*)$""")
 
     private suspend fun translateWithGroqLlm(lines: List<String>, srcLang: String, target: String): List<String>? {
-        if (!enabled() || lines.isEmpty()) return null
+        if (!enabled() || groqKeyInvalid || lines.isEmpty()) return null
         val out = ArrayList<String>(lines.size)
         for (batch in lines.chunked(40)) {
+            if (groqKeyInvalid) return null
             val prompt = "Translate these numbered subtitle lines from $srcLang to $target. " +
                 "They are dialogue from a film; translate faithfully and naturally, keep each line short. " +
                 "Reply with ONLY the lines in the format N|translation, same numbers, one per line, no commentary.\n\n" +
                 batch.mapIndexed { i, s -> "${i + 1}|$s" }.joinToString("\n")
-            var resp: String? = null
-            for (attempt in 0 until 2) {
+            var map: Map<Int, String>? = null
+            for (attempt in 0 until 3) {
+                if (groqKeyInvalid) return null
                 val model = pickModel() ?: return null
                 val json = groqMapper.writeValueAsString(
                     mapOf(
@@ -73,24 +77,33 @@ object AutoSub {
                         "messages" to listOf(mapOf("role" to "user", "content" to prompt))
                     )
                 )
-                resp = groqPost(
+                val resp = groqPost(
                     "https://api.groq.com/openai/v1/chat/completions",
                     json.toRequestBody("application/json".toMediaType())
                 )
-                if (resp != null) break
+                if (resp == null) {
+                    if (groqKeyInvalid) return null
+                    llmFailed.add(model)
+                    llmModel = null
+                    continue
+                }
+                val content = try {
+                    groqMapper.readValue(resp, ChatResp::class.java).choices?.firstOrNull()?.message?.content
+                } catch (_: Throwable) { null }
+                val parsed = HashMap<Int, String>()
+                content?.lines()?.forEach { l ->
+                    val m = TRANSLATE_LINE_RE.find(l)
+                    if (m != null) m.groupValues[1].toIntOrNull()?.let { n -> parsed[n] = m.groupValues[2].trim() }
+                }
+                if (parsed.size >= (batch.size * 0.5).toInt().coerceAtLeast(1)) {
+                    map = parsed
+                    break
+                }
+                ClipboardLogger.log("AutoSub", "dich: model $model tra sai dinh dang (${parsed.size}/${batch.size}), thu model khac")
                 llmFailed.add(model)
                 llmModel = null
             }
-            if (resp == null) return null
-            val content = try {
-                groqMapper.readValue(resp, ChatResp::class.java).choices?.firstOrNull()?.message?.content
-            } catch (_: Throwable) { null }
-            val map = HashMap<Int, String>()
-            content?.lines()?.forEach { l ->
-                val m = TRANSLATE_LINE_RE.find(l)
-                if (m != null) map[m.groupValues[1].toInt()] = m.groupValues[2].trim()
-            }
-            if (map.isEmpty()) return null
+            if (map == null) return null
             for ((i, s) in batch.withIndex()) out.add((map[i + 1] ?: s).replace('\n', ' '))
             delay(1200)
         }
@@ -127,7 +140,7 @@ object AutoSub {
         }
 
         val translated = translateWithGroqLlm(rawTexts, srcName, "Vietnamese")
-            ?: translate(rawTexts, srcLang, "vi")
+            ?: translateFree(rawTexts, srcLang, "vi")
             ?: return srtText
 
         for ((i, bi) in indices.withIndex()) {
@@ -144,8 +157,10 @@ object AutoSub {
         }
         return indices.joinToString("\n\n") { bi -> parsed[bi].joinToString("\n") }
     }
+
     /** Hỏi Groq xem tài khoản có model chat nào, chọn model phù hợp nhất. */
     private suspend fun pickModel(): String? {
+        if (groqKeyInvalid) return null
         llmModel?.let { return it }
         try {
             val r = app.get(
@@ -153,6 +168,15 @@ object AutoSub {
                 headers = mapOf("Authorization" to "Bearer $GROQ_API_KEY"),
                 timeout = 30
             )
+            if (r.code == 401 || r.code == 403) {
+                groqKeyInvalid = true
+                ClipboardLogger.log("AutoSub", "Groq ${r.code} khi lay models: kiem tra GROQ_API_KEY trong GitHub Secrets")
+                return null
+            }
+            if (r.code !in 200..299) {
+                ClipboardLogger.log("AutoSub", "models HTTP ${r.code}: ${r.text.take(160)}")
+                return null
+            }
             val ids = Regex(""""id"\s*:\s*"([^"]+)"""").findAll(r.text).map { it.groupValues[1] }.toList()
             ClipboardLogger.log("AutoSub", "models: ${ids.joinToString(",")}")
             val bad = Regex("whisper|guard|tts|orpheus|playai|allam|safeguard|embed", RegexOption.IGNORE_CASE)
@@ -165,6 +189,7 @@ object AutoSub {
             ClipboardLogger.log("AutoSub", "lay danh sach model loi: $t")
             return null
         }
+    }
     }
 
     private const val CHUNK_SECONDS = 240.0
@@ -603,6 +628,7 @@ object AutoSub {
     private data class ChatResp(@JsonProperty("choices") val choices: List<Choice>? = null)
 
     private suspend fun groqPost(url: String, body: RequestBody): String? {
+        if (groqKeyInvalid) return null
         repeat(6) { attempt ->
             try {
                 val r = app.post(
@@ -613,6 +639,11 @@ object AutoSub {
                 )
                 when {
                     r.code in 200..299 -> return r.text
+                    r.code == 401 || r.code == 403 -> {
+                        groqKeyInvalid = true
+                        ClipboardLogger.log("AutoSub", "Groq ${r.code}: key sai/bi thu hoi -> dung goi Groq (${r.text.take(160)})")
+                        return null
+                    }
                     r.code == 429 -> {
                         val wait = r.headers["retry-after"]?.toDoubleOrNull() ?: 20.0
                         ClipboardLogger.log("AutoSub", "Groq 429, cho ${wait}s")
@@ -721,7 +752,7 @@ object AutoSub {
         }
     }
 
-    private suspend fun translate(lines: List<String>, srcLang: String, target: String): List<String>? {
+   private suspend fun translateFree(lines: List<String>, srcLang: String, target: String): List<String>? {
         if (lines.isEmpty()) return emptyList()
         val srcIso = toIsoLang(srcLang)
         val tgtIso = toIsoLang(target)
@@ -744,6 +775,21 @@ object AutoSub {
             }
         }
         return out
+    }
+
+    private suspend fun translate(lines: List<String>, srcLang: String, target: String): List<String>? {
+        if (lines.isEmpty()) return emptyList()
+        val srcIso = toIsoLang(srcLang)
+        val tgtIso = toIsoLang(target)
+        if (srcIso != "auto" && srcIso == tgtIso) return lines
+        val srcName = when (srcIso) {
+            "ko" -> "Korean"
+            "ja" -> "Japanese"
+            "zh-CN" -> "Chinese"
+            "en" -> "English"
+            else -> srcLang
+        }
+        return translateWithGroqLlm(lines, srcName, target) ?: translateFree(lines, srcLang, target)
     }
 
     /** Dịch nhanh nội dung SRT/VTT ngoại ngữ sang Tiếng Việt (không cần Groq key hay máy tính). */
