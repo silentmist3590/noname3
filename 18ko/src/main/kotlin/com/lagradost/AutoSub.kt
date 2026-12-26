@@ -190,7 +190,6 @@ object AutoSub {
             return null
         }
     }
-    }
 
     private const val CHUNK_SECONDS = 240.0
     private val TARGETS = listOf("vi" to "Vietnamese")
