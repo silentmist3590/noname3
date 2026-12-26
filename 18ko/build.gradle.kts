@@ -1,18 +1,24 @@
-cloudstream {
-    description = "18ko (18korean.net) provider with OpenSubtitles / SubDL and AutoSub AI subtitles"
-    authors = listOf("silentmist3590")
-    status = 1
-    version = 3
-    tvTypes = listOf("Movie", "TvSeries")
-    requiresResources = false
-    language = "en"
-    iconUrl = "https://18korean.net/uploads/18kr-favicon-935dd8445229.png"
+import java.util.Properties
+
+fun secret(name: String): String {
+    System.getenv(name)?.let { if (it.isNotBlank()) return it }
+    val localProps = Properties()
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { localProps.load(it) }
+    return localProps.getProperty(name, "")
 }
 
 android {
-    namespace = "com.lagradost"
-}
-
-dependencies {
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+    // ... giữ nguyên namespace / compileSdk hiện tại của 18ko ...
+    defaultConfig {
+        minSdk = 21
+        buildConfigField("String", "GROQ_API_KEY", "\"${secret("GROQ_API_KEY")}\"")
+        buildConfigField("String", "OPENSUBTITLES_API_KEY", "\"${secret("OPENSUBTITLES_API_KEY")}\"")
+        buildConfigField("String", "SUBDL_API_KEY", "\"${secret("SUBDL_API_KEY")}\"")
+        buildConfigField("String", "WYZIE_API_KEY", "\"${secret("WYZIE_API_KEY")}\"")
+        buildConfigField("String", "TMDB_API_KEY", "\"${secret("TMDB_API_KEY")}\"")
+    }
+    buildFeatures {
+        buildConfig = true
+    }
 }
