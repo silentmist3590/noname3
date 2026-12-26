@@ -2,6 +2,7 @@ package com.lagradost
 
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
+import com.lagradost.ko18.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -33,14 +34,14 @@ import kotlin.math.abs
  * Tìm, lọc khớp chặt & giải nén phụ đề song song từ OpenSubtitles + SubDL + Wyzie + SubtitleCat:
  * - Xác minh chéo ID/tên phim/năm (±1)/tập (SxxExx) để không bao giờ nạp nhầm phụ đề phim khác.
  * - Tự giải nén .zip / .gz, bỏ qua .rar / .7z, chuẩn hóa UTF-8 / UTF-16 / Windows-1258.
- * - Nếu chưa có sub Tiếng Việt nhưng có sub Anh/ngoại ngữ đúng của phim -> tự dịch miễn phí sang Tiếng Việt.
+ * - Nếu chưa có sub Tiếng Việt nhưng có sub Anh/Hàn/Nhật/Trung -> đẩy sang Groq LLM dịch sang Tiếng Việt (lỗi/401 tự fallback GTX/MyMemory).
  */
 object SubtitleFetcher {
-    /** Dán key riêng của bạn vào đây (không commit key thật lên GitHub công khai). */
-    const val OPENSUBTITLES_API_KEY = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6"
-    const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
-    const val WYZIE_API_KEY = "wyzie-nqcqvfbyn1usfhn97uzkidw4rzqmvxwh"
-    private const val TMDB_API_KEY = "c3d997893bf55c01f39f821b53781547"
+    /** Key đọc từ BuildConfig (GitHub Actions Secrets / local.properties). */
+    val OPENSUBTITLES_API_KEY: String get() = BuildConfig.OPENSUBTITLES_API_KEY
+    val SUBDL_API_KEY: String get() = BuildConfig.SUBDL_API_KEY
+    val WYZIE_API_KEY: String get() = BuildConfig.WYZIE_API_KEY
+    private val TMDB_API_KEY: String get() = BuildConfig.TMDB_API_KEY
 
     private const val OS_UA = "18ko v1"
     private const val BROWSER_UA =
@@ -48,12 +49,17 @@ object SubtitleFetcher {
     private const val TMDB_PROXY = "https://tmdb-proxy.silentmist3590.workers.dev/3"
     private const val MAX_ARCHIVE_BYTES = 2_097_152
 
+    private val FOREIGN_LANGS = listOf("ko" to "kor", "ja" to "jpn", "zh" to "chi")
+
     private const val TARGET_OS_VI = 2
     private const val TARGET_OS_EN = 1
+    private const val TARGET_OS_FOREIGN = 1
     private const val TARGET_SD_VI = 2
     private const val TARGET_SD_EN = 1
+    private const val TARGET_SD_FOREIGN = 1
     private const val TARGET_WZ_VI = 2
     private const val TARGET_WZ_EN = 1
+    private const val TARGET_WZ_FOREIGN = 1
     private const val TARGET_SC_VI = 2
     private const val TARGET_SC_EN = 1
 
@@ -106,32 +112,38 @@ object SubtitleFetcher {
     )
 
     suspend fun fetch(q: Query, cb: (SubtitleFile) -> Unit) = withContext(Dispatchers.IO) {
-        val pool: ExecutorService = Executors.newFixedThreadPool(6)
+        val pool: ExecutorService = Executors.newFixedThreadPool(8)
         try {
             val resolved = resolveMeta(q)
             ClipboardLogger.log(
                 "Subs",
                 "Tìm song song (OpenSubs + SubDL + Wyzie + SubCat) | imdb=${resolved.imdbId ?: "-"} tmdb=${resolved.tmdbId ?: "-"} title=${resolved.title ?: q.title} year=${resolved.year ?: "-"}"
             )
-            val fOsVi = pool.submit(Callable<List<SubCandidate>> {
+            val tasks = ArrayList<Future<List<SubCandidate>>>()
+            tasks.add(pool.submit(Callable {
                 fromOpenSubtitlesQuota(resolved, q.season, q.episode, q.isSeries, "vi", "vie", TARGET_OS_VI)
-            })
-            val fOsEn = pool.submit(Callable<List<SubCandidate>> {
+            }))
+            tasks.add(pool.submit(Callable {
                 fromOpenSubtitlesQuota(resolved, q.season, q.episode, q.isSeries, "en", "eng", TARGET_OS_EN)
-            })
-            val fSd = pool.submit(Callable<List<SubCandidate>> {
+            }))
+            for ((code, os3) in FOREIGN_LANGS) {
+                tasks.add(pool.submit(Callable {
+                    fromOpenSubtitlesQuota(resolved, q.season, q.episode, q.isSeries, code, os3, TARGET_OS_FOREIGN)
+                }))
+            }
+            tasks.add(pool.submit(Callable {
                 fromSubDlQuota(resolved, q.season, q.episode, q.isSeries)
-            })
-            val fWz = pool.submit(Callable<List<SubCandidate>> {
+            }))
+            tasks.add(pool.submit(Callable {
                 fromWyzieQuota(resolved, q.season, q.episode, q.isSeries)
-            })
-            val fSc = pool.submit(Callable<List<SubCandidate>> {
+            }))
+            tasks.add(pool.submit(Callable {
                 fromSubtitleCatQuota(resolved, q.season, q.episode, q.isSeries)
-            })
+            }))
 
-            val merged = ArrayList<SubCandidate>(14)
-            val deadline = System.currentTimeMillis() + 9_500L
-            for (f: Future<List<SubCandidate>> in listOf(fOsVi, fOsEn, fSd, fWz, fSc)) {
+            val merged = ArrayList<SubCandidate>(18)
+            val deadline = System.currentTimeMillis() + 10_500L
+            for (f in tasks) {
                 val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(350L)
                 val part = runCatching { f.get(rem, TimeUnit.MILLISECONDS) }.getOrNull() ?: emptyList()
                 merged.addAll(part)
@@ -139,27 +151,36 @@ object SubtitleFetcher {
 
             val dedup = merged
                 .distinctBy { it.url }
-                .sortedWith(compareBy<SubCandidate> { if (it.langCode == "vi") 0 else 1 }.thenByDescending { it.score })
+                .sortedWith(
+                    compareBy<SubCandidate> {
+                        when (it.langCode) {
+                            "vi" -> 0
+                            "en" -> 1
+                            else -> 2
+                        }
+                    }.thenByDescending { it.score }
+                )
 
             val hasVi = dedup.any { it.langCode == "vi" }
             val seen = HashSet<String>()
 
-            // Chưa có phụ đề Tiếng Việt nhưng có sub Anh/ngoại ngữ đúng của phim -> tự dịch miễn phí sang Tiếng Việt
+            // Chưa có phụ đề Tiếng Việt nhưng có sub Anh/Hàn/Nhật/Trung -> đẩy sang Groq dịch sang Việt (lỗi/401 tự fallback GTX/MyMemory)
             if (!hasVi && dedup.isNotEmpty()) {
-                val src = dedup.first()
+                val src = dedup.firstOrNull { it.langCode != "vi" && it.langCode != "en" }
+                    ?: dedup.first()
                 try {
                     val srcBytes = httpGetBytes(src.url, mapOf("User-Agent" to BROWSER_UA))
                     if (srcBytes != null && srcBytes.isNotEmpty()) {
                         val srcText = decodeTextBytes(srcBytes)
                         if (looksLikeSubtitle(srcText)) {
-                            val viText = AutoSub.translateSrtToVi(srcText, src.langCode)
+                            val viText = AutoSub.translateSrtWithGroqToVi(srcText, src.langCode)
                             if (looksLikeSubtitle(viText)) {
                                 val hostedVi = LocalSubServer.publish(
                                     "auto_vi_${subSeq.incrementAndGet()}.srt",
                                     viText.toByteArray(Charsets.UTF_8)
                                 )
                                 if (seen.add(hostedVi)) {
-                                    cb(SubtitleFile("Tiếng Việt [Tự dịch]", hostedVi))
+                                    cb(SubtitleFile("Tiếng Việt [Tự dịch từ ${langLabel(src.langCode)}]", hostedVi))
                                     ClipboardLogger.log("Subs", "Đã tự dịch sang Tiếng Việt từ: ${src.label}")
                                 }
                             }
@@ -184,15 +205,25 @@ object SubtitleFetcher {
     }
 
     // ---------- Bộ lọc khớp chặt tên phim / năm / tập ----------
+    private fun isLatinText(s: String?): Boolean {
+        val t = s?.trim().orEmpty()
+        if (t.isBlank()) return false
+        val letters = t.filter { it.isLetter() }
+        if (letters.isEmpty()) return false
+        return letters.count { it.code < 0x0250 }.toDouble() / letters.length >= 0.7
+    }
+
     private fun normTokens(s: String): Set<String> {
         val cleaned = Normalizer.normalize(s, Normalizer.Form.NFD)
             .replace(Regex("""\p{InCombiningDiacriticalMarks}+"""), "")
             .lowercase()
             .replace(Regex("""\((?:19|20)\d{2}\)"""), " ")
             .replace(Regex("""\bs\d{1,2}e\d{1,2}\b"""), " ")
-            .replace(Regex("""[^a-z0-9]+"""), " ")
+            .replace(Regex("""[^\p{L}\p{N}]+"""), " ")
             .trim()
-        return cleaned.split(" ").filter { it.length >= 2 && it !in noiseTokens }.toSet()
+        return cleaned.split(" ").filter {
+            it.isNotBlank() && it !in noiseTokens && (it.length >= 2 || it.any { c -> c.code > 0x024F })
+        }.toSet()
     }
 
     private fun isYearCompatible(expectedYear: Int?, candidateYear: Int?): Boolean {
@@ -238,18 +269,24 @@ object SubtitleFetcher {
         var effYear = q.year
         val kind = if (q.isSeries) "tv" else "movie"
 
-        fun matchesQuery(obj: JSONObject): Boolean {
+        fun matchesQuery(obj: JSONObject, trustNonLatinYearMatch: Boolean = false): Boolean {
             val candTitle = obj.optString("title").ifBlank { obj.optString("name") }
             val candOrig = obj.optString("original_title").ifBlank { obj.optString("original_name") }
             val candYear = obj.optString("release_date").ifBlank { obj.optString("first_air_date") }
                 .take(4).toIntOrNull()
             if (q.title.isBlank()) return true
-            return isTitleMatch(q.title, q.year, candTitle, candYear) ||
+            if (isTitleMatch(q.title, q.year, candTitle, candYear) ||
                 isTitleMatch(q.title, q.year, candOrig, candYear)
+            ) return true
+            if (trustNonLatinYearMatch &&
+                isYearCompatible(q.year, candYear) &&
+                (!isLatinText(candTitle) || !isLatinText(candOrig))
+            ) return true
+            return false
         }
 
         if (TMDB_API_KEY.isNotBlank() && !TMDB_API_KEY.startsWith("YOUR_")) {
-            // 1. Xác minh lại tmdbId (nếu web gắn nhầm ID phim khác thì hủy để tìm lại theo tên)
+            // 1. Xác minh lại tmdbId (tin cậy ID của web khi TMDB trả tên chữ Hàn/Nhật/Trung và năm khớp)
             if (effTmdb != null) {
                 for (host in tmdbHosts) {
                     val txt = httpGetText(
@@ -257,7 +294,7 @@ object SubtitleFetcher {
                         mapOf("Accept" to "application/json")
                     ) ?: continue
                     val obj = runCatching { JSONObject(txt) }.getOrNull() ?: continue
-                    if (!matchesQuery(obj)) {
+                    if (!matchesQuery(obj, trustNonLatinYearMatch = true)) {
                         val wrongName = obj.optString("title").ifBlank { obj.optString("name") }
                         ClipboardLogger.log("Subs", "Hủy tmdbId sai ($effTmdb -> $wrongName)")
                         effTmdb = null
@@ -270,7 +307,8 @@ object SubtitleFetcher {
                             .takeIf { it.startsWith("tt") }
                     }
                     if (effTitle == null) {
-                        effTitle = obj.optString("title").ifBlank { obj.optString("name") }.takeIf { it.isNotBlank() }
+                        val tmdbTitle = obj.optString("title").ifBlank { obj.optString("name") }
+                        if (isLatinText(tmdbTitle)) effTitle = tmdbTitle
                     }
                     if (effYear == null) {
                         effYear = obj.optString("release_date").ifBlank { obj.optString("first_air_date") }
@@ -290,7 +328,7 @@ object SubtitleFetcher {
                     val obj = runCatching { JSONObject(txt) }.getOrNull() ?: continue
                     val arrKey = if (q.isSeries) "tv_results" else "movie_results"
                     val first = obj.optJSONArray(arrKey)?.optJSONObject(0) ?: continue
-                    if (!matchesQuery(first)) {
+                    if (!matchesQuery(first, trustNonLatinYearMatch = true)) {
                         val wrongName = first.optString("title").ifBlank { first.optString("name") }
                         ClipboardLogger.log("Subs", "Hủy imdbId sai ($effImdb -> $wrongName)")
                         effImdb = null
@@ -298,7 +336,8 @@ object SubtitleFetcher {
                     }
                     effTmdb = first.optInt("id", 0).takeIf { it > 0 }?.toString()
                     if (effTitle == null) {
-                        effTitle = first.optString("title").ifBlank { first.optString("name") }.takeIf { it.isNotBlank() }
+                        val tmdbTitle = first.optString("title").ifBlank { first.optString("name") }
+                        if (isLatinText(tmdbTitle)) effTitle = tmdbTitle
                     }
                     if (effYear == null) {
                         effYear = first.optString("release_date").ifBlank { first.optString("first_air_date") }
@@ -358,7 +397,7 @@ object SubtitleFetcher {
         os3Lang: String,
         quota: Int
     ): List<SubCandidate> {
-        val labelBase = if (normLang == "vi") "Tiếng Việt" else "English"
+        val labelBase = langLabel(normLang)
         val out = ArrayList<SubCandidate>(quota)
         val imdbDigits = meta.imdbId?.removePrefix("tt")?.trim()?.takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }
 
@@ -517,7 +556,7 @@ object SubtitleFetcher {
         episode: Int?,
         isSeries: Boolean
     ): List<SubCandidate> {
-        val out = ArrayList<SubCandidate>(TARGET_SD_VI + TARGET_SD_EN)
+        val out = ArrayList<SubCandidate>(TARGET_SD_VI + TARGET_SD_EN + TARGET_SD_FOREIGN)
 
         // 1. SubDL API v1
         if (SUBDL_API_KEY.isNotBlank() && !SUBDL_API_KEY.startsWith("YOUR_")) {
@@ -538,8 +577,8 @@ object SubtitleFetcher {
                 params.add("type=movie")
             }
             meta.year?.let { params.add("year=$it") }
-            params.add("languages=VI,EN")
-            params.add("subs_per_page=20")
+            params.add("languages=VI,EN,KO,JA,ZH")
+            params.add("subs_per_page=25")
 
             val jsonText = httpGetText("https://api.subdl.com/api/v1/subtitles?${params.joinToString("&")}")
             if (!jsonText.isNullOrBlank()) {
@@ -547,13 +586,16 @@ object SubtitleFetcher {
                 if (arr != null) {
                     var viCount = 0
                     var enCount = 0
+                    var foreignCount = 0
                     for (i in 0 until arr.length()) {
-                        if (viCount >= TARGET_SD_VI && enCount >= TARGET_SD_EN) break
+                        if (viCount >= TARGET_SD_VI && enCount >= TARGET_SD_EN && foreignCount >= TARGET_SD_FOREIGN) break
                         val o = arr.optJSONObject(i) ?: continue
                         val code = normalizeLang(o.optString("lang").ifBlank { o.optString("language") })
                         if (code == "vi" && viCount >= TARGET_SD_VI) continue
                         if (code == "en" && enCount >= TARGET_SD_EN) continue
-                        if (code != "vi" && code != "en") continue
+                        if (code != "vi" && code != "en") {
+                            if (code !in listOf("ko", "ja", "zh") || foreignCount >= TARGET_SD_FOREIGN) continue
+                        }
 
                         val relName = o.optString("release_name").ifBlank { o.optString("name") }
                         if (isSeries && season != null && episode != null) {
@@ -573,12 +615,19 @@ object SubtitleFetcher {
                         }
                         val hosted = extractAndHostSubtitle(full, mapOf("Referer" to "https://subdl.com/"), season, episode, "SubDL")
                             ?: continue
-                        if (code == "vi") {
-                            viCount++
-                            out.add(SubCandidate("vi", "Tiếng Việt #$viCount [SubDL]", hosted, 145 - viCount))
-                        } else {
-                            enCount++
-                            out.add(SubCandidate("en", "English #$enCount [SubDL]", hosted, 95 - enCount))
+                        when (code) {
+                            "vi" -> {
+                                viCount++
+                                out.add(SubCandidate("vi", "Tiếng Việt #$viCount [SubDL]", hosted, 145 - viCount))
+                            }
+                            "en" -> {
+                                enCount++
+                                out.add(SubCandidate("en", "English #$enCount [SubDL]", hosted, 95 - enCount))
+                            }
+                            else -> {
+                                foreignCount++
+                                out.add(SubCandidate(code, "${langLabel(code)} #$foreignCount [SubDL]", hosted, 70 - foreignCount))
+                            }
                         }
                     }
                     if (out.isNotEmpty()) return out
@@ -665,7 +714,13 @@ object SubtitleFetcher {
         if (apiKey.isBlank() || apiKey.startsWith("YOUR_")) return out
         val id = meta.imdbId?.takeIf { it.startsWith("tt") } ?: meta.tmdbId ?: return out
 
-        val targets = listOf("vi" to TARGET_WZ_VI, "en" to TARGET_WZ_EN)
+        val targets = listOf(
+            "vi" to TARGET_WZ_VI,
+            "en" to TARGET_WZ_EN,
+            "ko" to TARGET_WZ_FOREIGN,
+            "ja" to TARGET_WZ_FOREIGN,
+            "zh" to TARGET_WZ_FOREIGN
+        )
         for ((lang, quota) in targets) {
             val params = StringBuilder("id=$id&language=$lang&key=${URLEncoder.encode(apiKey, "UTF-8")}")
             if (isSeries && season != null && episode != null) {
@@ -692,8 +747,13 @@ object SubtitleFetcher {
                     text.toByteArray(Charsets.UTF_8)
                 )
                 count++
-                val label = if (lang == "vi") "Tiếng Việt #$count [Wyzie]" else "English #$count [Wyzie]"
-                out.add(SubCandidate(lang, label, hosted, if (lang == "vi") 155 - count else 100 - count))
+                val label = "${langLabel(lang)} #$count [Wyzie]"
+                val score = when (lang) {
+                    "vi" -> 155 - count
+                    "en" -> 100 - count
+                    else -> 75 - count
+                }
+                out.add(SubCandidate(lang, label, hosted, score))
             }
         }
         ClipboardLogger.log("Subs", "Wyzie trả ${out.size} phụ đề")
@@ -945,11 +1005,23 @@ object SubtitleFetcher {
         }
     }
 
+    private fun langLabel(code: String): String = when (code) {
+        "vi" -> "Tiếng Việt"
+        "en" -> "English"
+        "ko" -> "Korean"
+        "ja" -> "Japanese"
+        "zh" -> "Chinese"
+        else -> code.uppercase()
+    }
+
     private fun normalizeLang(raw: String): String {
         val s = raw.trim().lowercase()
         return when {
             s == "vi" || s == "vie" || s.contains("viet") || s.contains("tiếng việt") || s.contains("tieng viet") -> "vi"
             s == "en" || s == "eng" || s.contains("english") -> "en"
+            s == "ko" || s == "kor" || s.contains("korean") -> "ko"
+            s == "ja" || s == "jpn" || s.contains("japanese") -> "ja"
+            s == "zh" || s == "zho" || s == "chi" || s.startsWith("zh-") || s.contains("chinese") -> "zh"
             else -> s
         }
     }
