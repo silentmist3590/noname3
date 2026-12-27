@@ -14,10 +14,7 @@ include(":Vidnet")
 include(":Vidzen")
 include(":TubiTV")
 include(":Koddo")
-include(":Emv")
 include(":Rophim")
-include(":Eiga")
-include(":18ko")
 include(":VidNext")
 
 pluginManagement {
